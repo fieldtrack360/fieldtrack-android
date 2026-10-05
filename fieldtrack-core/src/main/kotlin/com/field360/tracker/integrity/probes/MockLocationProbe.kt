@@ -29,6 +29,13 @@ import com.field360.tracker.integrity.internal.IntegrityProbe
  * nothing where it is narrow. That limit is accepted deliberately: the alternative is
  * `QUERY_ALL_PACKAGES`, which this SDK will not force on its hosts — a Play policy
  * declaration for a diagnostic signal that the per-fix flag already covers.
+ *
+ * **Only packages that declare `ACCESS_MOCK_LOCATION`.** Developer options lists nothing
+ * else as a mock-location app, so a package without the declaration cannot be the one the
+ * user selected — whatever the app-op reports. And the app-op does misreport: on Xiaomi
+ * MIUI/HyperOS, OEM preinstalls that ship as ordinary user apps (`com.miui.screenrecorder`
+ * on a 2406ERN9CI) answer `MODE_ALLOWED` with no mock app selected at all. Under the
+ * default BLOCK policy that false positive refused `ready()` outright.
  */
 internal class MockLocationProbe(
     private val context: Context,
@@ -64,11 +71,16 @@ internal class MockLocationProbe(
         val packageManager = context.packageManager
 
         val installed = runCatching {
-            packageManager.getInstalledApplications(PackageManager.GET_META_DATA)
+            packageManager.getInstalledPackages(PackageManager.GET_PERMISSIONS)
         }.getOrDefault(emptyList())
 
         return installed.asSequence()
             .filterNot { it.packageName == context.packageName }
+            // The declaration first: it is already in hand from the list above, so the
+            // app-op binder call is only paid for the handful of packages that could be
+            // a mock-location app at all. See the class KDoc for why it is required.
+            .filter { ACCESS_MOCK_LOCATION in it.requestedPermissions.orEmpty() }
+            .mapNotNull { it.applicationInfo }
             // A system package holding the op is the platform's own test infrastructure,
             // not a fake-GPS app off the store.
             .filterNot { IntegrityEnvironment.isSystemPackage(it) }
@@ -96,4 +108,9 @@ internal class MockLocationProbe(
             }
             mode == AppOpsManager.MODE_ALLOWED
         }.getOrDefault(false)
+
+    internal companion object {
+        /** Hidden from the public SDK's `Manifest.permission`, so spelled out here. */
+        internal const val ACCESS_MOCK_LOCATION = "android.permission.ACCESS_MOCK_LOCATION"
+    }
 }
