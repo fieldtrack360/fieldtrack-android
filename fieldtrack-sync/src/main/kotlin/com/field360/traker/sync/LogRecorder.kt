@@ -2,7 +2,9 @@ package com.field360.traker.sync
 
 import com.field360.tracker.domain.model.ErrorCode
 import com.field360.tracker.domain.model.LocationAccuracy
+import com.field360.tracker.domain.model.LocationPowerSaveMode
 import com.field360.tracker.domain.model.PermissionTier
+import com.field360.tracker.domain.model.PowerReport
 import com.field360.tracker.domain.model.ProviderState
 import com.field360.tracker.domain.model.TrackerEvent
 import com.field360.tracker.motion.DeviceSensors
@@ -31,6 +33,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.util.Collections
 import java.util.IdentityHashMap
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -48,6 +51,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  * endpoint is for; the second already lives in the SDK's decision log and is read from
  * there at send time, because mirroring ~29 000 rows a shift into a second table is write
  * amplification, not diagnostics. `Heartbeat` is dropped for volume with nothing to say.
+ * `PowerReported` is carried — one row per report window, which is the volume it is for.
  *
  * ### Ordering, and why a channel
  *
@@ -391,6 +395,11 @@ internal class LogRecorder(
             !state.locationServicesEnabled ||
             state.accuracyAuthorization != LocationAccuracy.PRECISE ||
             !state.gpsEnabled ||
+            // Battery saver on its own is INFO — on most ROMs it leaves a foreground service
+            // alone. These two are the modes that switch providers off with the screen, which
+            // is to say for most of a shift.
+            state.locationPowerSaveMode == LocationPowerSaveMode.GPS_DISABLED_WHEN_SCREEN_OFF ||
+            state.locationPowerSaveMode == LocationPowerSaveMode.ALL_DISABLED_WHEN_SCREEN_OFF ||
             // `degraded`, never `!ignoringBatteryOptimizations`: not holding the exemption
             // is the normal state of almost every app, and warning on it would warn on a
             // whole fleet and therefore on none of it.
@@ -415,6 +424,7 @@ internal class LogRecorder(
                     "location_services_enabled" to state.locationServicesEnabled,
                     "fused_available" to state.fusedAvailable,
                     "power_save_mode" to state.powerSaveMode,
+                    "location_power_save_mode" to state.locationPowerSaveMode.name,
                     "airplane_mode" to state.airplaneMode,
                     // Says whether this describes a session that opened or an attempt that
                     // did not. Without it the two are indistinguishable on the server, and
@@ -443,7 +453,7 @@ internal class LogRecorder(
             if (!state.locationServicesEnabled) add("location services off")
             if (!state.gpsEnabled) add("GPS provider off")
             if (state.airplaneMode) add("airplane mode")
-            if (state.powerSaveMode) add("power save on")
+            if (state.powerSaveMode) add(powerSaveFault(state.locationPowerSaveMode))
             if (!state.fusedAvailable) add("no fused provider")
             // Named only when it is actually restrictive. The battery-optimisation
             // exemption on its own is not a fault and does not appear here.
@@ -461,6 +471,15 @@ internal class LogRecorder(
         } else {
             "Location degraded: ${faults.joinToString(", ")}"
         }
+    }
+
+    /** "power save on", plus what it does to location when that is known and not nothing. */
+    private fun powerSaveFault(mode: LocationPowerSaveMode): String = when (mode) {
+        LocationPowerSaveMode.NO_CHANGE, LocationPowerSaveMode.UNKNOWN -> "power save on"
+        LocationPowerSaveMode.GPS_DISABLED_WHEN_SCREEN_OFF -> "power save on (GPS off with screen off)"
+        LocationPowerSaveMode.ALL_DISABLED_WHEN_SCREEN_OFF -> "power save on (all location off with screen off)"
+        LocationPowerSaveMode.FOREGROUND_ONLY -> "power save on (location for foreground only)"
+        LocationPowerSaveMode.THROTTLE_REQUESTS_WHEN_SCREEN_OFF -> "power save on (location throttled with screen off)"
     }
 
     private fun motionDraft(session: String, sensors: DeviceSensors): Draft {
@@ -555,10 +574,15 @@ internal class LogRecorder(
                     // two. What the process emitted before this point was held by core
                     // (`EarlyEventBuffer`) — in a revived process that is the "capture
                     // resumed" line and the session start, which were otherwise lost.
-                    earlyEvents().forEach { early ->
-                        replayed += early.event
-                        handle(early.event, early)
+                    val early = earlyEvents()
+                    early.forEach {
+                        replayed += it.event
+                        handle(it.event, it)
                     }
+                    // Once for the whole replay. The probe reads the device *now*, so ten
+                    // held refusals would otherwise write ten identical lines stamped
+                    // with the replay instant rather than one picture of the device.
+                    if (early.any { it.event.isStartBlocking() }) recordSessionLocation(force = true)
                 }
                 .collect { event ->
                     // An event emitted between the subscription above and core's claim is in
@@ -596,11 +620,15 @@ internal class LogRecorder(
         // refused at a gate emits one of these and returns — no session row, no
         // EnabledChange, and until now nothing in the channel describing the
         // device that refused. `force` because there is nothing to deduplicate
-        // against and every refusal is worth having.
-        if (event is TrackerEvent.Error && event.code in START_BLOCKING) {
+        // against and every refusal is worth having. Live ones only: a replay probes
+        // once for all of its refusals, in `attach`.
+        if (at == null && event.isStartBlocking()) {
             recordSessionLocation(force = true)
         }
     }
+
+    private fun TrackerEvent.isStartBlocking(): Boolean =
+        this is TrackerEvent.Error && code in START_BLOCKING
 
     /**
      * Writes one `process_start` entry for this process, when it starts with a session
@@ -828,6 +856,7 @@ internal class LogRecorder(
                     put("permission", state.permission.name)
                     put("accuracy_authorization", state.accuracyAuthorization.name)
                     put("power_save", state.powerSaveMode)
+                    put("location_power_save", state.locationPowerSaveMode.name)
                     put("airplane", state.airplaneMode)
                     put("fused_available", state.fusedAvailable)
                     // Only when there is a real transition to describe. Reading the entry
@@ -888,6 +917,35 @@ internal class LogRecorder(
             data = null,
         )
 
+        // INFO, so it rides the scheduled upload: a battery report that caused a network
+        // wake of its own would be measuring itself.
+        is TrackerEvent.PowerReported -> draft(
+            level = LogLevel.INFO,
+            tag = TAG_POWER,
+            code = CODE_POWER_REPORT,
+            message = powerMessage(report),
+            data = jsonObjectOrNull(
+                mapOf(
+                    "window_ms" to report.windowMs,
+                    "battery_pct" to report.batteryPercent,
+                    "battery_pct_drop" to report.batteryPercentDrop,
+                    "drain_ma" to report.drainMa,
+                    "drain_pct_per_hour" to report.drainPercentPerHour,
+                    "plugged" to report.pluggedDuringWindow,
+                    "screen_on_ms" to report.screenOnMs,
+                    "power_save" to report.powerSaveMode,
+                    "fixes" to report.fixesDelivered,
+                    "wakelock_ms" to report.wakeLockHeldMs,
+                    "one_shots" to report.oneShotFixes,
+                    "remote_wakes" to report.remoteWakes,
+                    "remote_wake_one_shots_skipped" to report.remoteWakeOneShotsSkipped,
+                    "cadence_ms" to report.cadenceMs,
+                    "parked_tier" to report.parkedTier,
+                    "motion_state" to report.motionState.name,
+                ),
+            ),
+        )
+
         // The two that are lifecycle boundaries rather than notifications. These are the
         // only place a session start or stop ever reaches the server.
         is TrackerEvent.EnabledChange -> draft(
@@ -936,6 +994,34 @@ internal class LogRecorder(
 
         // Points, rejections, heartbeats, battery and licence answers — see the class KDoc.
         else -> null
+    }
+
+    /**
+     * The report as one line a person can read in a log viewer without opening `data`:
+     * the device figures first, because they are what a battery complaint is about, then
+     * the SDK's share of the same window.
+     */
+    private fun powerMessage(report: PowerReport): String = buildString {
+        append("${report.windowMs / MILLIS_PER_MINUTE} min: battery ")
+        append(report.batteryPercent?.let { "$it%" } ?: "unknown")
+        when {
+            report.pluggedDuringWindow -> append(" (plugged in)")
+            report.drainPercentPerHour != null -> {
+                append(" (")
+                report.drainMa?.let { append("$it mA, ") }
+                append(String.format(Locale.US, "%.1f%%/h", report.drainPercentPerHour))
+                append(")")
+            }
+        }
+        append(", screen on ${report.screenOnMs / MILLIS_PER_MINUTE} min")
+        append(" | sdk: ${report.fixesDelivered} fixes")
+        append(", wake lock ${report.wakeLockHeldMs / MILLIS_PER_SECOND} s")
+        append(", ${report.oneShotFixes} one-shots")
+        append(", ${report.remoteWakes} remote wakes (${report.remoteWakeOneShotsSkipped} skipped)")
+        append(", cadence ")
+        append(report.cadenceMs?.let { "${it / MILLIS_PER_SECOND} s" } ?: "off")
+        if (report.parkedTier) append(" parked")
+        append(", ${report.motionState}")
     }
 
     /**
@@ -1033,6 +1119,8 @@ internal class LogRecorder(
         const val TAG_MOTION = "Motion"
         const val TAG_SESSION = "Session"
         const val TAG_GEOFENCE = "Geofence"
+        const val TAG_POWER = "Power"
+        const val CODE_POWER_REPORT = "POWER_REPORT"
 
         /** The session's motion-hardware line, as `code` — what a dashboard filters on. */
         const val CODE_DEVICE_MOTION = "DEVICE_MOTION"
@@ -1070,6 +1158,7 @@ internal class LogRecorder(
         const val UNSET_NANOS = Long.MIN_VALUE
         const val NANOS_PER_MILLI = 1_000_000L
         const val MILLIS_PER_MINUTE = 60_000L
+        const val MILLIS_PER_SECOND = 1_000L
         const val DEFAULT_CAPACITY = 5_000
 
         /**

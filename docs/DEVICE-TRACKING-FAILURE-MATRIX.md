@@ -201,7 +201,7 @@ Minimum viable "keep tracking alive" UX, derived from the rows above:
 | Battery/background status on the settings screen, re-read in `onResume` | `PermissionManager.backgroundRestrictions()` → `degraded`, `backgroundRestricted`, `standbyBucket`, `ignoringBatteryOptimizations` |
 | Two-tap exemption always; one-tap when your listing qualifies | `batteryOptimizationSettingsIntent()`; `batteryExemptionRequestIntent()` (null unless **you** declared `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`) |
 | Exact heartbeat where policy allows | Declare `SCHEDULE_EXACT_ALARM` in **your** manifest; `ServiceHeartbeat` upgrades at runtime. Check `PermissionManager.canScheduleExactAlarms()`; on API 34+ launch `exactAlarmSettingsIntent()` (null when nothing to ask) |
-| OEM setup screen keyed on `Build.MANUFACTURER` with the §2 menu paths | — |
+| OEM setup screen keyed on `Build.MANUFACTURER` with the §2 menu paths | `PermissionManager.oemBackgroundSettingsIntent()` opens the OEM autostart / background screen (null → `appSettingsIntent()` + the §2 path as text) |
 | Banner on `PowerSaveChange`, `CaptureSuspended`, `Error(TRACKER_DEAD)`, `Error(FGS_START_REFUSED)`, `SessionInterrupted` | `Tracker.events` |
 | Lean `Application.onCreate`; WorkManager initializer removed | INTEGRATION-GUIDE §1.7 |
 | Diagnostics shipped by default so the row can be identified after the fact | `SyncConfig.syncLogs = true` (default) |

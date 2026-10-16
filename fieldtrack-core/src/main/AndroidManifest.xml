@@ -22,6 +22,25 @@
       sensitive and must be the host's explicit choice, never auto-requested (EC-15).
     -->
 
+    <!--
+      The OEM security apps PermissionManager.oemBackgroundSettingsIntent() resolves into.
+      API 30+ hides other packages from resolveActivity unless they are listed here; these
+      are package-scoped queries, not QUERY_ALL_PACKAGES, and carry no Play review.
+    -->
+    <queries>
+        <package android:name="com.miui.securitycenter" />
+        <package android:name="com.coloros.safecenter" />
+        <package android:name="com.oppo.safe" />
+        <package android:name="com.coloros.oppoguardelf" />
+        <package android:name="com.oneplus.security" />
+        <package android:name="com.vivo.permissionmanager" />
+        <package android:name="com.iqoo.secure" />
+        <package android:name="com.samsung.android.lool" />
+        <package android:name="com.samsung.android.sm_cn" />
+        <package android:name="com.huawei.systemmanager" />
+        <package android:name="com.asus.mobilemanager" />
+    </queries>
+
     <application>
 
         <service
@@ -56,6 +75,11 @@
         -->
         <receiver
             android:name=".service.ServiceHeartbeatReceiver"
+            android:exported="false" />
+
+        <!-- Delete intent of the tap-to-resume notification; see RecoveryNotification. -->
+        <receiver
+            android:name=".service.RecoveryDismissedReceiver"
             android:exported="false" />
 
         <receiver

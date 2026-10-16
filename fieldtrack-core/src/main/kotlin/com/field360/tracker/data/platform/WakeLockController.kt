@@ -6,6 +6,7 @@ import com.field360.tracker.ServiceConfig
 import com.field360.tracker.WakeLockPolicy
 import com.field360.tracker.sdkLog
 import com.field360.tracker.sdkWarn
+import com.field360.traker.geo.port.Clock
 import com.field360.traker.geo.port.TrackLogger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -39,6 +40,12 @@ import kotlinx.coroutines.launch
  * a third of the wall clock rather than all of it, and the duty cycle falls further the
  * slower the tier.
  *
+ * That third is now a rule rather than a coincidence of two defaults: a stream fix holds
+ * the lock for `wakeLockMs` or a third of its cadence tier, whichever is shorter. Before
+ * the cap, every tier faster than the hold — the 12 s vehicular tier, the 4 s turn burst, a
+ * host's 15 s base interval — re-armed the lock before it could lapse, and `PER_FIX` held
+ * the CPU for the whole drive exactly as `CONTINUOUS` does.
+ *
  * ### What PER_FIX gives up, said plainly
  *
  * The timed loops — `HealthLoop`, the motion tick — run on `delay`, which is a coroutine
@@ -57,6 +64,7 @@ import kotlinx.coroutines.launch
 internal class WakeLockController(
     private val context: Context,
     private val logger: TrackLogger,
+    private val clock: Clock,
 ) {
 
     /**
@@ -74,6 +82,15 @@ internal class WakeLockController(
 
     /** Re-arms the lock under [WakeLockPolicy.CONTINUOUS]; null under every other policy. */
     private var renewalJob: Job? = null
+
+    // Held-time accounting for `PowerAudit`, on `elapsedRealtimeNanos`. One open block —
+    // [blockStartNanos] to [blockEndNanos], the latter in the future while the lock is held —
+    // plus the total of blocks already closed. Mirrors what the lock does rather than
+    // asking it: `WakeLock` exposes `isHeld` and nothing about how long.
+    private val accounting = Any()
+    private var blockStartNanos = 0L
+    private var blockEndNanos = 0L
+    private var closedHeldNanos = 0L
 
     /**
      * Applies the session's policy. Called from `TrackingService` on every start command,
@@ -115,12 +132,31 @@ internal class WakeLockController(
      * pipeline is about to reject still has to be *judged*, and the judging is the work
      * that needs the CPU. A no-op under every policy but [WakeLockPolicy.PER_FIX], and
      * cheap enough to sit on the capture path — one volatile read in the common case.
+     *
+     * @param cadenceTierMs the request interval of the stream that produced the fix, or
+     *   `null` for a fix from no stream — a one-shot, the backstop, a host insert — which
+     *   keeps the full `wakeLockMs`. See [holdFor].
      */
-    fun onFixDelivered() {
+    fun onFixDelivered(cadenceTierMs: Long?) {
         if (policy != WakeLockPolicy.PER_FIX) return
-        val hold = holdMs
+        val hold = holdFor(holdMs, cadenceTierMs)
         if (hold <= 0L) return
         acquire(hold)
+    }
+
+    /**
+     * Wake-lock time since the previous call, ms — including a hold still running, up to
+     * now. The first call covers everything since the controller was created.
+     */
+    fun takeHeldMs(): Long = synchronized(accounting) {
+        val now = clock.elapsedRealtimeNanos()
+        val openNanos = (minOf(now, blockEndNanos) - blockStartNanos).coerceAtLeast(0L)
+        val heldNanos = closedHeldNanos + openNanos
+        closedHeldNanos = 0L
+        // The open block is carried on from now, or collapsed if it already lapsed, so the
+        // part just reported is never reported again.
+        blockStartNanos = minOf(now, blockEndNanos)
+        heldNanos / NANOS_PER_MS
     }
 
     /** Drops the lock and any renewal loop. Part of the service's teardown. */
@@ -144,23 +180,72 @@ internal class WakeLockController(
             sdkWarn { logger.w(TAG, "PowerManager refused a wake lock: ${it.message}") }
         }.getOrNull()?.also { lock = it } ?: return
 
-        runCatching { held.acquire(timeoutMs) }
+        if (runCatching { held.acquire(timeoutMs) }.isSuccess) noteAcquired(timeoutMs)
     }
 
     private fun releaseNow() {
         val held = lock ?: return
         lock = null
         runCatching { if (held.isHeld) held.release() }
+        noteReleased()
     }
 
-    private companion object {
-        const val TAG = "WakeLock"
+    /**
+     * A re-arm of this non-counted lock *replaces* its timeout rather than extending it, so
+     * the block's end is set, not maxed — a shorter hold landing inside a longer one really
+     * does end the lock sooner.
+     */
+    private fun noteAcquired(timeoutMs: Long) = synchronized(accounting) {
+        val now = clock.elapsedRealtimeNanos()
+        if (now >= blockEndNanos) {
+            closedHeldNanos += (blockEndNanos - blockStartNanos).coerceAtLeast(0L)
+            blockStartNanos = now
+        }
+        blockEndNanos = now + timeoutMs * NANOS_PER_MS
+    }
+
+    private fun noteReleased() = synchronized(accounting) {
+        val now = clock.elapsedRealtimeNanos()
+        if (now < blockEndNanos) blockEndNanos = now
+    }
+
+    internal companion object {
+        private const val TAG = "WakeLock"
+        private const val NANOS_PER_MS = 1_000_000L
+
+        /**
+         * The fraction of a cadence tier one fix may hold the CPU for, as a divisor.
+         *
+         * A third because that is what the 20 s default already was against the 60 s
+         * default tier, which is the duty cycle this policy was designed and field-tested
+         * at; the cap extends it to the tiers that were silently getting all of it.
+         */
+        private const val TIER_FRACTION = 3L
+
+        /**
+         * Floor under the tier-derived hold, ms. The pipeline and its row write take
+         * milliseconds, but a frozen process thaws and a coroutine dispatches first, and
+         * below this a navigation-rate fix could release the lock before its own consumer
+         * ran — the race the lock exists to win.
+         */
+        private const val MIN_TIER_HOLD_MS = 2_000L
+
+        /**
+         * The hold for one fix: [holdMs], capped at [TIER_FRACTION] of [cadenceTierMs] and
+         * never pushed below [MIN_TIER_HOLD_MS] by the cap. A `null` tier is not a stream
+         * fix and gets [holdMs] unchanged; so does a [holdMs] already under the floor.
+         */
+        fun holdFor(holdMs: Long, cadenceTierMs: Long?): Long {
+            val tier = cadenceTierMs ?: return holdMs
+            if (tier <= 0L) return holdMs
+            return minOf(holdMs, maxOf(tier / TIER_FRACTION, MIN_TIER_HOLD_MS))
+        }
 
         /**
          * Namespaced with the SDK's package, because a wake-lock tag is what `dumpsys power`
          * and Play Console's excessive-wakelock report attribute the hold to. A generic tag
          * makes a battery complaint impossible to trace to whoever caused it.
          */
-        const val WAKE_LOCK_TAG = "fieldtrack:tracking"
+        private const val WAKE_LOCK_TAG = "fieldtrack:tracking"
     }
 }

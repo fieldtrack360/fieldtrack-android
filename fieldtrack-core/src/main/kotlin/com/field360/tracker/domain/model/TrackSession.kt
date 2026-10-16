@@ -128,6 +128,37 @@ public enum class PermissionTier { NONE, FOREGROUND_ONLY, FULL }
 public enum class LocationAccuracy { APPROXIMATE, PRECISE }
 
 /**
+ * What battery saver does to location right now — `PowerManager.getLocationPowerSaveMode()`.
+ *
+ * `powerSaveMode` alone says battery saver is on, not what it costs the track: the same
+ * switch is harmless on one ROM and turns GPS off with the screen on another, and the OEM
+ * picks which. Field logs had a quarter of a fleet on battery saver and a device with no raw
+ * fix for four hours, with nothing to tell the two apart.
+ */
+public enum class LocationPowerSaveMode {
+    /** Battery saver is off, or on without touching location. */
+    NO_CHANGE,
+
+    /** GPS is turned off while the screen is off. Background tracking falls back to network. */
+    GPS_DISABLED_WHEN_SCREEN_OFF,
+
+    /** Every provider is turned off while the screen is off. Background tracking stops. */
+    ALL_DISABLED_WHEN_SCREEN_OFF,
+
+    /**
+     * Only foreground apps get location. A foreground service counts as one, so this
+     * leaves a running session alone and starves one whose service is down.
+     */
+    FOREGROUND_ONLY,
+
+    /** Requests are throttled while the screen is off. Fixes arrive late and thinned. */
+    THROTTLE_REQUESTS_WHEN_SCREEN_OFF,
+
+    /** Battery saver is on, and the platform cannot say what it does (below API 28, or a value this SDK does not know). */
+    UNKNOWN,
+}
+
+/**
  * @property locationServicesEnabled the Settings master switch. Not the union of
  *   [gpsEnabled] and [networkEnabled] — from API 28 the platform answers this directly, and
  *   the two can disagree: a device with every provider off still reports location "enabled"
@@ -135,6 +166,8 @@ public enum class LocationAccuracy { APPROXIMATE, PRECISE }
  * @property airplaneMode airplane mode is on. Not a gate — GPS keeps working in airplane
  *   mode on most devices, while network positioning does not — but it is the first thing to
  *   check when a track degrades to GPS-only or stops in a building.
+ * @property locationPowerSaveMode what battery saver does to location; always
+ *   [LocationPowerSaveMode.NO_CHANGE] while [powerSaveMode] is off.
  */
 public data class ProviderState(
     val gpsEnabled: Boolean = false,
@@ -145,7 +178,14 @@ public data class ProviderState(
     val fusedAvailable: Boolean = false,
     val powerSaveMode: Boolean = false,
     val airplaneMode: Boolean = false,
+    val locationPowerSaveMode: LocationPowerSaveMode = LocationPowerSaveMode.NO_CHANGE,
 ) {
+    /**
+     * Whether any provider the SDK can use is switched on: the master switch and at least
+     * one of GPS and network. Permission is a separate question.
+     */
+    internal fun canLocate(): Boolean = locationServicesEnabled && (gpsEnabled || networkEnabled)
+
     /**
      * This state as the per-point wire snapshot uploaded with every coordinate.
      *
@@ -311,6 +351,14 @@ public sealed interface TrackerEvent {
      * here only.
      */
     public data class LicenseChecked(val info: LicenseInfo) : TrackerEvent
+
+    /**
+     * One window of battery accounting for the open session — see [PowerReport].
+     *
+     * Every `ServiceConfig.powerReportIntervalMin` minutes while a session is open, from the
+     * supervision loop; never with no session, and never when the interval is `0`.
+     */
+    public data class PowerReported(val report: PowerReport) : TrackerEvent
     public data class Diagnostic(val message: String) : TrackerEvent
     public data class Error(val code: ErrorCode, val message: String) : TrackerEvent
 }

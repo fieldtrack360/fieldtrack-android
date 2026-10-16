@@ -5,6 +5,8 @@ import android.content.Context
 import android.location.Location
 import com.field360.tracker.DesiredAccuracy
 import com.field360.tracker.GeolocationConfig
+import com.field360.tracker.TrackerConfig
+import com.field360.tracker.TrackingMode
 import com.google.android.gms.common.ConnectionResult
 import com.google.android.gms.common.GoogleApiAvailability
 import com.google.android.gms.location.CurrentLocationRequest
@@ -131,6 +133,34 @@ internal object LocationRequests {
         return config.maxUpdateDelayMs.coerceIn(intervalMs, intervalMs * MAX_BATCH_MULTIPLE)
     }
 
+    /**
+     * The geolocation config the stream requests with while parked, or `null` where the
+     * parked tier does not apply — see [GeolocationConfig.stationaryIntervalMs].
+     *
+     * Expressed as a config rather than a fourth tier flag on [stream] so that every source,
+     * the fused one and the three `LocationManager` ones alike, builds the parked request
+     * through the code path it already has: interval, priority and batching are all fields
+     * it reads. The faster tiers still outrank it through [intervalFor], so a parked fix
+     * reporting vehicular speed is answered at the vehicular interval without first
+     * leaving this tier.
+     *
+     * Takes the whole [TrackerConfig] for one field outside geolocation: the watchdog judges
+     * a parked device on `service.deadTrackerStationaryMin`, and a tier slower than half of
+     * that would have it reported dead between two of its own fixes.
+     */
+    fun parkedTier(config: TrackerConfig): GeolocationConfig? {
+        val geo = config.geolocation
+        if (geo.trackingMode != TrackingMode.ADAPTIVE || geo.navigationMode) return null
+        val watchdogCap = config.service.deadTrackerStationaryMin * MS_PER_MINUTE / 2
+        val interval = geo.stationaryIntervalMs.coerceAtMost(watchdogCap)
+        if (interval <= geo.intervalMs) return null
+        return geo.copy(
+            intervalMs = interval,
+            desiredAccuracy = geo.stationaryAccuracy ?: geo.desiredAccuracy,
+            maxUpdateDelayMs = 0,
+        )
+    }
+
     fun oneShot(config: GeolocationConfig): CurrentLocationRequest =
         CurrentLocationRequest.Builder()
             .setPriority(Priority.PRIORITY_HIGH_ACCURACY)
@@ -146,6 +176,8 @@ internal object LocationRequests {
     }
 
     private const val ONE_SHOT_MAX_AGE_MS = 5_000L
+
+    private const val MS_PER_MINUTE = 60_000L
 
     /** Two intervals of batching: still a battery win, still a live feedback loop. */
     private const val MAX_BATCH_MULTIPLE = 2L

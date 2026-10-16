@@ -12,6 +12,7 @@ import android.provider.Settings
 import com.field360.tracker.data.location.LocationSource
 import com.field360.tracker.domain.model.ErrorCode
 import com.field360.tracker.domain.model.LocationAccuracy
+import com.field360.tracker.domain.model.LocationPowerSaveMode
 import com.field360.tracker.domain.model.PermissionTier
 import com.field360.tracker.domain.model.ProviderState
 import com.field360.tracker.domain.model.TrackerEvent
@@ -134,6 +135,7 @@ internal class ProviderStateMonitor(
      */
     fun refresh() {
         val previous = _state.value
+        val powerSave = powerManager.isPowerSaveMode
         val next = ProviderState(
             gpsEnabled = runCatching {
                 locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER)
@@ -145,8 +147,9 @@ internal class ProviderStateMonitor(
             permission = permissions.tier(),
             accuracyAuthorization = permissions.accuracy(),
             fusedAvailable = locationSource.isAvailable(),
-            powerSaveMode = powerManager.isPowerSaveMode,
+            powerSaveMode = powerSave,
             airplaneMode = airplaneMode(),
+            locationPowerSaveMode = locationPowerSaveMode(powerSave),
         )
         val first = !observed
         observed = true
@@ -236,9 +239,25 @@ internal class ProviderStateMonitor(
         }
     }
 
-    /** Whether any provider the SDK can use is switched on. Mirrors `CaptureGate`. */
-    private fun ProviderState.canLocate(): Boolean =
-        locationServicesEnabled && (gpsEnabled || networkEnabled)
+    /**
+     * What battery saver does to location. Read only while it is on: the platform answers
+     * `NO_CHANGE` with it off anyway, and the read is skipped rather than trusted.
+     *
+     * Below API 28 there is no such call, so battery saver on is `UNKNOWN` there — which is
+     * the honest answer, since what it does is the OEM's choice.
+     */
+    private fun locationPowerSaveMode(powerSave: Boolean): LocationPowerSaveMode {
+        if (!powerSave) return LocationPowerSaveMode.NO_CHANGE
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return LocationPowerSaveMode.UNKNOWN
+        return when (runCatching { powerManager.locationPowerSaveMode }.getOrNull()) {
+            LOCATION_MODE_NO_CHANGE -> LocationPowerSaveMode.NO_CHANGE
+            LOCATION_MODE_GPS_DISABLED_WHEN_SCREEN_OFF -> LocationPowerSaveMode.GPS_DISABLED_WHEN_SCREEN_OFF
+            LOCATION_MODE_ALL_DISABLED_WHEN_SCREEN_OFF -> LocationPowerSaveMode.ALL_DISABLED_WHEN_SCREEN_OFF
+            LOCATION_MODE_FOREGROUND_ONLY -> LocationPowerSaveMode.FOREGROUND_ONLY
+            LOCATION_MODE_THROTTLE_REQUESTS_WHEN_SCREEN_OFF -> LocationPowerSaveMode.THROTTLE_REQUESTS_WHEN_SCREEN_OFF
+            else -> LocationPowerSaveMode.UNKNOWN
+        }
+    }
 
     /**
      * The Settings master switch, which is **not** the union of the two providers: a device
@@ -278,5 +297,17 @@ internal class ProviderStateMonitor(
             AppOpsManager.OPSTR_FINE_LOCATION,
             AppOpsManager.OPSTR_COARSE_LOCATION,
         )
+
+        /**
+         * The `PowerManager.LOCATION_MODE_*` values, restated rather than referenced for the
+         * reason `BackgroundRestrictions` restates the standby buckets: they postdate this
+         * module's `minSdk`, and referencing them is an `InlinedApi` error. Only compared
+         * against on API 28+, where the platform defines them.
+         */
+        const val LOCATION_MODE_NO_CHANGE = 0
+        const val LOCATION_MODE_GPS_DISABLED_WHEN_SCREEN_OFF = 1
+        const val LOCATION_MODE_ALL_DISABLED_WHEN_SCREEN_OFF = 2
+        const val LOCATION_MODE_FOREGROUND_ONLY = 3
+        const val LOCATION_MODE_THROTTLE_REQUESTS_WHEN_SCREEN_OFF = 4
     }
 }

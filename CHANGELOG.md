@@ -38,6 +38,74 @@ and validate the result. It covers every exported version, and a companion case 
 
 ### Added
 
+- **Parked cadence tier in `ADAPTIVE`** (`GeolocationConfig.stationaryIntervalMs`, default
+  `300_000`; `stationaryAccuracy`, default `null` = `desiredAccuracy`). `ADAPTIVE` documented
+  itself as "heartbeat-only while stationary" but kept the stream at `intervalMs` with high
+  accuracy while parked, so a phone on a desk paid for the receiver every minute all shift and
+  the filter discarded what it produced. The stream now drops to one fix per
+  `stationaryIntervalMs` (OS batching off) at `STATIONARY`, and also after `stopTimeoutMin`
+  with no movement since the session opened — a session started, or revived after an OEM
+  kill, on a parked device never reaches `STATIONARY`. `MOVING` restores the moving tiers at
+  once, and any faster tier outranks it. Capped at half of `deadTrackerStationaryMin` so the
+  watchdog cannot declare a parked device dead between fixes. **Behaviour change:** a move
+  that significant motion, activity recognition *and* the stationary geofence all miss is now
+  noticed up to five minutes late instead of up to one interval. A value ≤ `intervalMs`
+  (including `0`) restores the old behaviour. `CONTINUOUS` and `MOTION_ONLY` are unchanged.
+
+- **`TrackerEvent.PowerReported` / `PowerReport`** (`ServiceConfig.powerReportIntervalMin`,
+  default `15`, `0` disables). Every window of an open session: battery level and drop,
+  average drain in mA from the charge counter (cross-checked against the level to reject
+  devices that report mAh as µAh), drain as %/hour, whether it was plugged in, **screen-on
+  time**, and the SDK's own spend over the same window — fixes delivered, wake-lock time,
+  one-shots, remote wakes and how many skipped their fix, cadence tier, motion state. Field
+  devices reported "10 % an hour" with nothing in the logs to say how much of it was the
+  screen; this is that number. Emitted from the supervision loop (no timer of its own) and
+  carried by `fieldtrack-sync`'s log channel as tag `Power`, code `POWER_REPORT`, at `INFO`,
+  so it rides the scheduled upload rather than causing one.
+
+- **`PermissionManager.oemBackgroundSettingsIntent()`** — opens the OEM's own autostart /
+  background-activity screen (MIUI Autostart, ColorOS Startup manager, vivo Background
+  startup, Samsung battery, Huawei/Honor, ASUS), or `null` when the ROM has none we know.
+  Field logs show OPPO `o-kill`, MIUI `OneKeyClean` and vivo kills taking the process down
+  with the foreground service running on devices already exempt from battery optimisation;
+  this switch is the remedy, and no platform intent reaches it. Each candidate is resolved
+  and checked as exported before it is returned. `fieldtrack-core`'s manifest gains a
+  package-scoped `<queries>` block for those apps (not `QUERY_ALL_PACKAGES`).
+
+- **Tap-to-resume notification on `FGS_START_REFUSED`** (`fieldtrack-core`). When the OS
+  refuses a background start of the foreground service with a session open, the SDK posts a
+  "Tracking paused — tap to resume" notification. Its tap starts `TrackingService` directly
+  (`ACTION_RESUME`, same session, host app not opened), which a notification tap makes legal
+  on API 31+ where every automatic retry — restore worker, backstop, inexact heartbeat — is
+  refused the same way as the first start. Field logs from a Xiaomi device showed a 41-minute
+  hole after "OneKeyClean" with nothing but the refusal on record. Removed when the service
+  promotes by any route and on session end. A swipe dismisses it for the rest of the
+  session (persisted, so it holds across process death); the next session prompts again. New `ServiceConfig` fields, all defaulted:
+  `showRecoveryNotification` (`true`), `recoveryNotificationTitle`, `recoveryNotificationText`,
+  `recoveryNotificationChannelId` (`"trackit_recovery"`), `recoveryNotificationChannelName`;
+  builder `.showRecoveryNotification()`, `.recoveryNotification(title, text)`,
+  `.recoveryNotificationChannel(id, name)`. Emits the diagnostic `foreground service start
+  refused; posted tap-to-resume notification`.
+
+- **`WakeResult.LOCATION_OFF`** (`fieldtrack-core`). `Tracker.wake` with a session open and
+  location services off no longer forces a fix or starts the service. It drains the upload
+  queue and answers `LOCATION_OFF`, and a running service is left suspended by `CaptureGate`
+  as before. Field logs from an Infinix on API 36 had each wake in that state cold-start the
+  process, have the location-typed service refused three or four times (`FGS_START_REFUSED`)
+  and spend 30 s on a one-shot that ended `FIX_TIMEOUT gps=false`, every three minutes for
+  two hours. A server should stop pushing a device that answers this: nothing a push does can
+  turn location back on. Appended last, so existing ordinals are unchanged.
+
+- **`ProviderState.locationPowerSaveMode` / `LocationPowerSaveMode`** (`fieldtrack-core`).
+  What battery saver does to location (`PowerManager.getLocationPowerSaveMode()`): `NO_CHANGE`,
+  `GPS_DISABLED_WHEN_SCREEN_OFF`, `ALL_DISABLED_WHEN_SCREEN_OFF`, `FOREGROUND_ONLY`,
+  `THROTTLE_REQUESTS_WHEN_SCREEN_OFF`, or `UNKNOWN`. Before this, `powerSaveMode = true` was
+  all a gap investigation had, on half the devices of one field export, with no way to tell
+  a harmless saver from one that turns GPS off with the screen. `fieldtrack-sync` records it on
+  `DEVICE_LOCATION` (`location_power_save_mode`) and provider lines (`location_power_save`),
+  names it in the message ("power save on (GPS off with screen off)"), and logs the two
+  screen-off "disabled" modes at `WARN`.
+
 - **`Tracker.wake(context)` — remote wake for FCM** (`fieldtrack-core`). Call it from the
   host's `FirebaseMessagingService.onMessageReceived` when the server sends a high-priority,
   data-only message for a device whose open shift has stopped uploading. Service alive →
@@ -304,6 +372,47 @@ and validate the result. It covers every exported version, and a companion case 
 
 ### Fixed
 
+- **`WakeLockPolicy.PER_FIX` held the CPU continuously on any tier faster than `wakeLockMs`.**
+  Each stream fix re-armed a 20 s hold, so the 12 s vehicular tier, the 4 s turn burst and a
+  host's 15 s base interval never let it lapse — `PER_FIX` behaved as `CONTINUOUS` for every
+  drive. A stream fix now holds for `wakeLockMs` or a third of its own cadence tier, whichever
+  is shorter, never under 2 s; the 60 s default tier keeps its 20 s. One-shot and backstop
+  fixes keep the full `wakeLockMs`. With `aggressiveOemProfile()`, the doubled hold now only
+  takes effect on tiers of 120 s and slower.
+- **`Tracker.wake` and the backstop forced a high-accuracy one-shot at a stream that was
+  already delivering.** Field logs: the server pushed every 3 minutes for as long as a device
+  was idle (9–19 an hour), and 562 of 576 wakes found the service alive — each one a fresh GNSS
+  session whose fix the stationary filter then rejected like the stream's own. Both now skip
+  the one-shot when the stream's newest raw fix is within one interval plus its batch window
+  (plus 60 s). Wakes still drain the upload queue every time; the `WakeResult` and the
+  `remote wake: <RESULT>` log line are unchanged.
+- **`Tracker.wake` reported `ALIVE` for a wake that cold-started a dead process.** The process
+  start resumes the open session before `onMessageReceived` runs, so the service was already
+  up when the wake looked, and every OEM-kill recovery was filed as "was fine all along" (one
+  OPPO: 68 `ALIVE`, 0 `REVIVED`, 21 process restarts in a day). A running service in a process
+  younger than 30 s now reports `REVIVED`.
+- **Stream fixes dropped as `Out Of Order` behind a one-shot.** The stream is batched, a
+  one-shot is not, so a forced fix (remote wake, activity transition, backstop) could reach the
+  ingestor ahead of stream fixes older than itself. Judged first, it moved the clock forward,
+  and the batch that landed after it was discarded fix by fix. A fourth drop in a row would
+  have reset the filter as a reboot. One OPPO export had 7 of its 12 drops within 32 s of a
+  remote wake, three of them in one batch. A one-shot now flushes the provider first and is
+  held in the ingestor until older stream fixes are judged: the first stream fix as new or
+  newer releases it, or 2 s pass.
+- **`Tracker.wake` reported `REVIVED` when the service was refused at `startForeground`.**
+  `startForegroundService` returning is the command being queued. On API 34+ a location-typed
+  service can still be refused after that, so the log read `remote wake: REVIVED` followed by
+  `FGS_START_REFUSED`. The wake now waits up to 5 s for the service's own promotion and
+  answers `REFUSED` when it fails. The geofence and activity receivers do not wait, because
+  they ignore the result.
+- **One-shots attempted with location services off.** Each one waited out its full 30 s for
+  a guaranteed `FIX_TIMEOUT gps=false` and counted toward the retry cap. `OneShotProvider` now
+  checks the providers first (fresh, so a cold process is not judged on its defaults) and
+  returns at once. `BackstopWorker` also stops retrying a fix that cannot exist.
+- **One `DEVICE_LOCATION` line per held `START_BLOCKING` error on log-channel attach.** Each
+  `FGS_START_REFUSED` replayed from `EarlyEventBuffer` forced its own probe, all stamped with
+  the replay instant — ten identical lines on a Xiaomi after five refused restores. A replay
+  now probes once; live errors still probe every time.
 - **Stationary wake-fence exit dropped as `unknown_geofence:fieldtrack-stationary`, leaving
   the tracker STATIONARY through the drive that followed.** Seen on an OPPO CPH2681: a
   25-minute straight line on the map. `StationaryFence.register()` wrote its store row only

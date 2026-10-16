@@ -12,7 +12,10 @@ public enum class WakeResult {
     /** The service was already running. A fix and an upload were requested. */
     ALIVE,
 
-    /** A session was open with no service behind it, and the service was started. */
+    /**
+     * A session was open with no service behind it, and the service was started — by
+     * this wake, or by the cold process start the wake caused.
+     */
     REVIVED,
 
     /**
@@ -32,4 +35,16 @@ public enum class WakeResult {
 
     /** The session lookup did not finish inside the wake window; nothing was started. */
     TIMED_OUT,
+
+    /**
+     * A session is open but location services are off, so no fix was requested and no
+     * service was started. A running service is left as it is, and capture resumes on its
+     * own when location comes back. An upload of anything already queued was still
+     * requested.
+     *
+     * Nothing a push does can change this. A server that keeps pushing a device in this
+     * state only spends the battery of a device that cannot report anyway, so this is the
+     * answer to stop on until the device next reports a point.
+     */
+    LOCATION_OFF,
 }

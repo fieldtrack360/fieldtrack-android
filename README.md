@@ -382,13 +382,15 @@ Builder methods for the whole blocks: `.geolocation()`, `.motion()`, `.service()
 | `navigationMode` | `Boolean` | `false` | ~1 Hz high-accuracy profile that overrides every adaptive tier. **Requires `service.foregroundService`** |
 | `navigationIntervalMs` | `Long` | `1_000` | Navigation interval |
 | `navigationFastestIntervalMs` | `Long` | `500` | Navigation floor |
+| `stationaryIntervalMs` | `Long` | `300_000` | Parked tier, `ADAPTIVE` only — the stream's interval once the device is parked. ≤ `intervalMs` (or `0`) keeps the base interval |
+| `stationaryAccuracy` | `DesiredAccuracy?` | `null` | Parked-tier priority; `null` keeps `desiredAccuracy` |
 
 **`TrackingMode`**
 
 | Value | Behaviour |
 |---|---|
 | `CONTINUOUS` | Stream at `intervalMs` always; the filter does all thinning. Highest fidelity, highest battery |
-| `ADAPTIVE` | Stream while moving with adaptive cadence; heartbeat-only while stationary (default) |
+| `ADAPTIVE` | Stream while moving with adaptive cadence; slowed to `stationaryIntervalMs` (5 min) while parked, with the filter keeping only the heartbeat (default) |
 | `MOTION_ONLY` | Location fully off while stationary. Lowest battery, coarsest stop timing |
 
 **`LocationProviderType`**
@@ -465,17 +467,25 @@ Builder: `.useSignificantMotion()`, `.useStepCorroboration()`, `.useAcceleromete
 | `backstopIntervalMin` | `Int` | `15` | WorkManager backstop period |
 | `deadTrackerMovingMin` | `Int` | `30` | Minutes with no fix while moving before declaring the tracker dead |
 | `deadTrackerStationaryMin` | `Int` | `60` | Same, while stationary |
-| `wakeLockMs` | `Long` | `20_000` | Wake-lock hold during a capture burst |
+| `wakeLockMs` | `Long` | `20_000` | Wake-lock hold per delivered fix, capped at a third of the fix's cadence tier (never below 2 s) |
 | `notificationTitle` | `String` | `"Tracking active"` | Foreground notification title |
 | `notificationText` | `String` | `"Recording your location"` | Foreground notification body |
 | `notificationChannelId` | `String` | `"trackit_tracking"` | Channel id |
 | `notificationChannelName` | `String` | `"Location tracking"` | Channel name shown in system settings |
 | `notificationSmallIconResName` | `String?` | `null` | Drawable **resource name** (e.g. `"ic_tracking"`) for the small icon |
+| `showRecoveryNotification` | `Boolean` | `true` | On `FGS_START_REFUSED` with a session open, post a "tap to resume" notification. The tap restarts the service in the same session (legal on API 31+, unlike background retries). A swipe silences it until the session ends |
+| `recoveryNotificationTitle` | `String` | `"Tracking paused"` | Tap-to-resume title |
+| `recoveryNotificationText` | `String` | `"Tap to resume location tracking"` | Tap-to-resume body |
+| `recoveryNotificationChannelId` | `String` | `"trackit_recovery"` | Channel id (`IMPORTANCE_DEFAULT`, separate from the quiet ongoing channel) |
+| `recoveryNotificationChannelName` | `String` | `"Tracking alerts"` | Channel name shown in system settings |
+| `powerReportIntervalMin` | `Int` | `15` | How often a session emits `PowerReported` (battery drain, screen-on time, SDK spend). `0` disables |
 
 Builder: `.foregroundService()`, `.stopOnTerminate()`, `.startOnBoot()`, `.healthLoopMs()`,
 `.watchdogIntervalMs()`, `.watchdogThrottleMs()`, `.backstopIntervalMin()`,
 `.deadTrackerMovingMin()`, `.deadTrackerStationaryMin()`, `.wakeLockMs()`,
-`.notification(title, text)`, `.notificationChannel(id, name)`, `.notificationSmallIconResName()`.
+`.notification(title, text)`, `.notificationChannel(id, name)`, `.notificationSmallIconResName()`,
+`.showRecoveryNotification()`, `.recoveryNotification(title, text)`, `.recoveryNotificationChannel(id, name)`,
+`.powerReportIntervalMin()`.
 
 ### 5.6 `AccuracyConfig`
 
@@ -674,6 +684,7 @@ lifecycleScope.launch {
 | `Heartbeat` | `atMs: Long` | **Control-plane** liveness tick (distinct from the data-plane heartbeat) |
 | `PowerSaveChange` | `enabled: Boolean` | Battery saver on/off |
 | `BatteryChange` | `battery: BatteryInfo` | Plug, unplug, low, okay — and drift the capture path notices |
+| `PowerReported` | `report: PowerReport` | Every `powerReportIntervalMin` (15) during a session: battery drain, screen-on time, and the SDK's own fixes, wake-lock time, one-shots and cadence tier for the same window |
 | `GeofenceAdded` / `GeofenceRemoved` | `geofence` / `geofenceId` | Registry changed |
 | `GeofenceEntered` / `GeofenceExited` | `geofence: TrackerGeofence` | A fence was crossed |
 | `SessionInterrupted` | `session: TrackSession` | `ready()` found a session left open by a crash or force-stop — you decide what to do |
@@ -725,7 +736,7 @@ sealed interface TrackerResult<out T> {
 | `COARSE_ONLY` | Approximate-only access defeats the pipeline's gates |
 | `LOCATION_DISABLED` | GPS and network providers both off |
 | `PLAY_SERVICES_UNAVAILABLE` | Fused provider unavailable — switch to `GPS_ONLY` |
-| `FGS_START_REFUSED` | The OS refused the foreground service start |
+| `FGS_START_REFUSED` | The OS refused the foreground service start. With a session open the SDK posts a tap-to-resume notification (`showRecoveryNotification`) |
 | `NOTIFICATION_HIDDEN` | The foreground notification is not visible |
 | `FIX_TIMEOUT` | No usable fix within `oneShotTimeoutMs` |
 | `STORAGE_FULL` | No room to persist |

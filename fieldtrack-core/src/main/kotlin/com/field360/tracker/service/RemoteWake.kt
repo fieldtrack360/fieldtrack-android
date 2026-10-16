@@ -2,6 +2,8 @@ package com.field360.tracker.service
 
 import android.content.Context
 import android.os.Looper
+import android.os.Process
+import android.os.SystemClock
 import com.field360.tracker.di.TrackerGraph
 import com.field360.tracker.domain.model.TrackerEvent
 import com.field360.tracker.domain.model.WakeResult
@@ -36,6 +38,13 @@ internal object RemoteWake {
      */
     private const val TIMEOUT_MS = 8_000L
 
+    /**
+     * How young a process must be for a running service to count as revived by this
+     * wake. FCM delivers within a few seconds of the cold start it causes; anything
+     * older was alive before the message was sent.
+     */
+    private const val FRESH_PROCESS_MS = 30_000L
+
     fun wake(context: Context): WakeResult {
         val appContext = context.applicationContext
         val graph = TrackerGraph.get(appContext)
@@ -58,20 +67,76 @@ internal object RemoteWake {
     }
 
     private suspend fun run(appContext: Context, graph: TrackerGraph): WakeResult {
-        // Advisory, as everywhere it is read: between an OS kill and `onDestroy` it is a
-        // stale `true`, the capture below reaches no collector, and `BackstopWorker` is
-        // what recovers. Accepted rather than probed — there is no cheap probe that is
-        // any less stale.
-        val result = if (TrackingService.running) {
-            CaptureBus.request()
-            WakeResult.ALIVE
-        } else {
-            reviveTrackingService(appContext, graph)
+        val result = when {
+            !locationAvailable(graph) -> locationOff(graph)
+
+            // Advisory, as everywhere it is read: between an OS kill and `onDestroy` it is a
+            // stale `true`, the capture below reaches no collector, and `BackstopWorker` is
+            // what recovers. Accepted rather than probed — there is no cheap probe that is
+            // any less stale.
+            TrackingService.running -> {
+                // A stream that is visibly delivering already gives the server what a forced
+                // fix would — the same pipeline judges both, and on a parked device rejects
+                // both. The servers this was built for push every few minutes for as long as
+                // the device is idle, so each skipped one-shot is a GNSS session saved for
+                // every push, all shift. The sync drain below still runs either way.
+                val delivering = graph.streamController.isDelivering(graph.watchdog.rawFixAgeMs())
+                if (!delivering) CaptureBus.request()
+                graph.powerAudit.onRemoteWake(oneShotSkipped = delivering)
+                // A wake delivered to a dead package starts the process first, and process
+                // start resumes the open session before `onMessageReceived` runs — so the
+                // service is up by the time we look. Reporting that as ALIVE files every
+                // OEM-kill recovery as "was fine all along", which is the opposite of what the
+                // server needs to know. A process this young had no service when the wake
+                // was sent.
+                if (processIsFresh()) WakeResult.REVIVED else WakeResult.ALIVE
+            }
+
+            else -> {
+                graph.powerAudit.onRemoteWake(oneShotSkipped = false)
+                reviveTrackingService(appContext, graph, awaitPromotion = true)
+            }
         }
         // Whatever happened above, a queued backlog is what the server is missing.
         graph.syncScheduler.onRemoteWake()
         return result
     }
+
+    /**
+     * Whether any provider is switched on, read fresh rather than from the monitor's last
+     * state: in a process this wake just cold-started the monitor has not looked yet, and
+     * its constructor default reads every provider as off.
+     */
+    private fun locationAvailable(graph: TrackerGraph): Boolean {
+        val monitor = graph.providerStateMonitor
+        monitor.refresh()
+        return monitor.state.value.canLocate()
+    }
+
+    /**
+     * Location services are off, so neither half of a wake can produce anything.
+     *
+     * The forced fix cannot land: with every provider off it is a 30-second wait for a
+     * guaranteed `FIX_TIMEOUT`. The revival is worse — field logs from an Infinix on API 36
+     * show each wake in this state cold-starting the process and having the location-typed
+     * service refused three or four times (`FGS_START_REFUSED`), every three minutes, for as
+     * long as the server kept pushing. A running service is left as it is: `CaptureGate`
+     * already holds it suspended and rearms it when the providers return.
+     *
+     * Reported as its own result so the server can stop pushing a device whose user has
+     * switched location off — a push cannot fix that, and the next one costs the same.
+     * The upload drain still runs: what was recorded before the switch went off is what
+     * the server is missing.
+     */
+    private suspend fun locationOff(graph: TrackerGraph): WakeResult {
+        graph.powerAudit.onRemoteWake(oneShotSkipped = true)
+        // A wake never speaks for a session that does not exist, location or not.
+        if (!TrackingService.running && graph.sessions.current() == null) return WakeResult.NO_SESSION
+        return WakeResult.LOCATION_OFF
+    }
+
+    private fun processIsFresh(): Boolean =
+        SystemClock.elapsedRealtime() - Process.getStartElapsedRealtime() < FRESH_PROCESS_MS
 
     private fun report(graph: TrackerGraph, result: WakeResult) {
         graph.events.tryEmit(TrackerEvent.Diagnostic("remote wake: ${result.name}"))

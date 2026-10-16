@@ -45,7 +45,8 @@ private fun Context.trackItGraph(): TrackerGraph = TrackerGraph.get(applicationC
  * The 15-minute safety net.
  *
  * Captures a fix even when the continuous stream has died — an OEM kill, a refused FGS
- * promotion, a provider that stopped delivering. It feeds the **shared** ingestor
+ * promotion, a provider that stopped delivering — and only then: a stream that is still
+ * delivering is left to do so. It feeds the **shared** ingestor
  * rather than deriving its own `past`, which is the whole point: the reference had the
  * worker and the service judging fixes against different anchors while mutating one
  * static filter (SOURCE-AUDIT A3).
@@ -94,6 +95,17 @@ internal class BackstopWorker(
         // that was killed before it re-armed. This is the second thing that can notice,
         // and unlike `HealthLoop.ensureHeartbeatArmed` it still runs with the service dead.
         ServiceHeartbeat.schedule(applicationContext, config.service)
+
+        // The net is for a stream that has stopped. One that is visibly delivering would
+        // only see this fix land beside its own — four extra high-accuracy sessions an
+        // hour, on the parked devices whose stream was slowed precisely to save them.
+        if (deps.streamController.isDelivering(deps.watchdog.rawFixAgeMs())) return Result.success()
+
+        // With location off the one-shot below is skipped, and `noFix` would read that null
+        // as a miss and retry twice for a fix that cannot exist. Nothing was missed; the
+        // next period looks again.
+        deps.providerStateMonitor.refresh()
+        if (!deps.providerStateMonitor.state.value.canLocate()) return Result.success()
 
         // Through OneShotProvider, not the raw source: it carries the timeout, the
         // retry cap and the mutex that stops a coincident activity-transition capture

@@ -96,6 +96,7 @@
 -keep public class com.field360.tracker.domain.model.LicenseInfo { public protected *; }
 -keep public class com.field360.tracker.domain.model.LicenseStatus { public protected *; }
 -keep public class com.field360.tracker.domain.model.LocationAccuracy { public protected *; }
+-keep public class com.field360.tracker.domain.model.LocationPowerSaveMode { public protected *; }
 -keep public class com.field360.tracker.domain.model.PermissionTier { public protected *; }
 -keep public class com.field360.tracker.domain.model.PointQuery { public protected *; }
 -keep public class com.field360.tracker.domain.model.PointQuery$Companion { public protected *; }
@@ -106,6 +107,7 @@
 -keep public class com.field360.tracker.domain.model.BatteryInfo { public protected *; }
 -keep public class com.field360.tracker.domain.model.BatteryInfo$Companion { public protected *; }
 -keep public class com.field360.tracker.domain.model.PowerSource { public protected *; }
+-keep public class com.field360.tracker.domain.model.PowerReport { public protected *; }
 -keep public class com.field360.tracker.domain.model.TrackerEvent { public protected *; }
 -keep public class com.field360.tracker.domain.model.TrackerEvent$* { public protected *; }
 -keep public class com.field360.tracker.domain.model.TrackerResult { public protected *; }
@@ -160,6 +162,7 @@
 # behaviour nobody remembers.
 -keep class com.field360.tracker.service.TrackingService { <init>(); }
 -keep class com.field360.tracker.service.BootReceiver { <init>(); }
+-keep class com.field360.tracker.service.RecoveryDismissedReceiver { <init>(); }
 -keep class com.field360.tracker.motion.ActivityTransitionReceiver { <init>(); }
 -keep class com.field360.tracker.motion.StationaryFenceReceiver { <init>(); }
 

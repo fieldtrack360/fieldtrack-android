@@ -11,6 +11,7 @@ import com.field360.traker.geo.port.Clock
 import com.field360.traker.geo.model.MotionState
 import com.field360.traker.geo.port.TrackLogger
 import com.field360.tracker.domain.model.ErrorCode
+import com.field360.tracker.data.platform.PowerAudit
 import com.field360.tracker.domain.usecase.StopTrackingUseCase
 import com.field360.tracker.integrity.internal.IntegrityMonitor
 import com.field360.tracker.motion.MotionController
@@ -59,6 +60,7 @@ HealthLoop(
     private val logger: TrackLogger,
     private val integrityMonitor: IntegrityMonitor,
     private val stopTracking: StopTrackingUseCase,
+    private val powerAudit: PowerAudit,
 ) {
 
     private var job: Job? = null
@@ -88,6 +90,8 @@ HealthLoop(
      */
     fun start(scope: CoroutineScope, config: TrackerConfig, onSessionClosed: () -> Unit) {
         job?.cancel()
+        // Idempotent, so the per-start-command restart of this loop keeps the window open.
+        if (config.service.powerReportIntervalMin > 0) powerAudit.start()
         job = scope.launch {
             // Liveness, on the cadence the config actually names.
             launch {
@@ -112,6 +116,7 @@ HealthLoop(
         job = null
         lastIntegrityCheckNanos = 0
         lastRestrictions = null
+        powerAudit.stop()
     }
 
     /**
@@ -165,6 +170,12 @@ HealthLoop(
         // Spec §3.4 step 3 and §12.2 check 3: rows queued, or the last sync gone stale,
         // means run the queue. A no-op unless the host configured sync with autoSync on.
         syncScheduler.onSupervisionTick()
+
+        // On this loop rather than a timer of its own: a report must never be the reason
+        // the device woke up.
+        powerAudit.reportIfDue(config.service.powerReportIntervalMin)?.let {
+            events.tryEmit(TrackerEvent.PowerReported(it))
+        }
 
         // Health is judged first; the heartbeat then records that the loop is alive.
         events.tryEmit(TrackerEvent.Heartbeat(clock.wallTimeMs()))

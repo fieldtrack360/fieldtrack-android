@@ -132,6 +132,14 @@ public data class TrackerConfig(
                 add("geolocation.navigationMode requires service.foregroundService")
             }
         }
+        // Negatives only. A value at or below intervalMs is a legal way to say "no parked
+        // tier" — refusing it would fail every host with a slow base interval on upgrade.
+        if (geolocation.stationaryIntervalMs < 0) {
+            add("geolocation.stationaryIntervalMs must be >= 0 (0 disables the parked tier)")
+        }
+        if (service.powerReportIntervalMin < 0) {
+            add("service.powerReportIntervalMin must be >= 0 (0 disables the report)")
+        }
         if (persistence.maxDaysToPersist < 0) add("persistence.maxDaysToPersist must be >= 0")
 
         addAll(geolocation.accuracy.validate())
@@ -362,6 +370,14 @@ public data class TrackerConfig(
         public fun navigationFastestIntervalMs(value: Long): Builder =
             apply { geolocation = geolocation.copy(navigationFastestIntervalMs = value) }
 
+        /** See [GeolocationConfig.stationaryIntervalMs]. `0` keeps the base interval while parked. */
+        public fun stationaryIntervalMs(value: Long): Builder =
+            apply { geolocation = geolocation.copy(stationaryIntervalMs = value) }
+
+        /** See [GeolocationConfig.stationaryAccuracy]. `null` keeps [GeolocationConfig.desiredAccuracy]. */
+        public fun stationaryAccuracy(value: DesiredAccuracy?): Builder =
+            apply { geolocation = geolocation.copy(stationaryAccuracy = value) }
+
         public fun oneShotTimeoutMs(value: Long): Builder =
             apply { geolocation = geolocation.copy(oneShotTimeoutMs = value) }
 
@@ -491,6 +507,27 @@ public data class TrackerConfig(
         public fun notificationSmallIconResName(value: String?): Builder =
             apply { service = service.copy(notificationSmallIconResName = value) }
 
+        /** See [ServiceConfig.showRecoveryNotification]. On by default. */
+        public fun showRecoveryNotification(value: Boolean): Builder =
+            apply { service = service.copy(showRecoveryNotification = value) }
+
+        /** Wording of the tap-to-resume prompt posted on `FGS_START_REFUSED`. */
+        public fun recoveryNotification(title: String, text: String): Builder =
+            apply {
+                service = service.copy(
+                    recoveryNotificationTitle = title,
+                    recoveryNotificationText = text,
+                )
+            }
+
+        public fun recoveryNotificationChannel(id: String, name: String): Builder =
+            apply {
+                service = service.copy(
+                    recoveryNotificationChannelId = id,
+                    recoveryNotificationChannelName = name,
+                )
+            }
+
         /** Diagnostic only — see [ServiceConfig.showSyncStatusInNotification]. */
         public fun showSyncStatusInNotification(value: Boolean): Builder =
             apply { service = service.copy(showSyncStatusInNotification = value) }
@@ -512,6 +549,10 @@ public data class TrackerConfig(
                     syncNotificationText = text,
                 )
             }
+
+        /** See [ServiceConfig.powerReportIntervalMin]. `0` disables the report. */
+        public fun powerReportIntervalMin(value: Int): Builder =
+            apply { service = service.copy(powerReportIntervalMin = value) }
 
         // ── persistence ──────────────────────────────────────────────────────
 
@@ -715,6 +756,45 @@ public data class GeolocationConfig(
     val navigationMode: Boolean = false,
     val navigationIntervalMs: Long = 1_000,
     val navigationFastestIntervalMs: Long = 500,
+    /**
+     * Request interval while the device is parked, in [TrackingMode.ADAPTIVE] only. A value
+     * at or below [intervalMs] — `0` included — leaves the stream at [intervalMs] while
+     * parked, which is the behaviour before this tier existed.
+     *
+     * [TrackingMode.ADAPTIVE] has always described itself as "heartbeat-only while
+     * stationary", and the stream never actually slowed down: a phone on a desk held a
+     * high-accuracy request at the base interval for the whole shift, waking the GNSS
+     * receiver and the CPU every minute to produce fixes the stationary filter then threw
+     * away. Field devices parked at a site for hours were the battery complaint.
+     *
+     * What this gives up is the stream as a wake path. A move that significant motion,
+     * activity recognition and the stationary geofence all miss is noticed by the next
+     * parked fix — up to this long later rather than up to [intervalMs] later (EC-57). Any
+     * of the three firing, or a parked fix reporting vehicular speed, restores the moving
+     * tiers at once.
+     *
+     * Entered at the `STATIONARY` transition, and also once a session that opened parked has
+     * gone `motion.stopTimeoutMin` without moving — a session started, or revived after an
+     * OEM kill, at a desk never passes through `STATIONARY` at all. OS batching is off on
+     * this tier: one fix per window has nothing to batch, and holding it for another
+     * interval would only deliver it later. Capped at half of
+     * `service.deadTrackerStationaryMin`, so the watchdog never reports a healthy parked
+     * device dead between two of its own fixes.
+     *
+     * Ignored in [TrackingMode.CONTINUOUS], which streams at [intervalMs] always — and is
+     * what `MotionQuality.POOR` hardware is forced into, because there the stream is the only
+     * wake path — and in [TrackingMode.MOTION_ONLY], which stops the stream outright.
+     */
+    val stationaryIntervalMs: Long = 300_000,
+    /**
+     * Priority of the parked-tier request; `null`, the default, keeps [desiredAccuracy].
+     *
+     * [DesiredAccuracy.BALANCED] saves more — Wi-Fi and cell rather than GNSS — but those
+     * centroids hop indoors, and every hop is one more candidate for the stationary-drift
+     * defences to judge. [stationaryIntervalMs] is most of the saving on its own; lower this
+     * only on a fleet where a parked fix is not worth the receiver at all.
+     */
+    val stationaryAccuracy: DesiredAccuracy? = null,
 )
 
 @Serializable
@@ -929,6 +1009,33 @@ public data class ServiceConfig(
     val notificationChannelName: String = "Location tracking",
     val notificationSmallIconResName: String? = null,
     /**
+     * Post a "tap to resume" notification when the OS refuses to start the foreground
+     * service from the background (`FGS_START_REFUSED`) with a session still open.
+     *
+     * On API 31+ that refusal is the normal state after an OEM kill, and every automatic
+     * revival path the SDK owns — the restore worker, the backstop, an inexact heartbeat
+     * alarm — is itself a background start, so each one is refused the same way. Without
+     * this the session stays open and unrecorded until the user happens to open the app;
+     * field logs show 41-minute holes on MIUI after a "OneKeyClean".
+     *
+     * A tap on a notification is on the platform's allowlist for starting a foreground
+     * service, so the tap resumes capture directly — it starts the service, it does not
+     * open the host app, and it does not open a new session. Removed as soon as the
+     * service is back by any route, and when the session ends.
+     *
+     * Needs `POST_NOTIFICATIONS` on API 33+, the same as the ongoing notification; without
+     * it the post is skipped silently and recovery falls back to the slower paths.
+     */
+    val showRecoveryNotification: Boolean = true,
+    val recoveryNotificationTitle: String = "Tracking paused",
+    val recoveryNotificationText: String = "Tap to resume location tracking",
+    /**
+     * Separate from [notificationChannelId] on purpose: the ongoing notification's channel
+     * is `IMPORTANCE_LOW` so it stays quiet, and a prompt that needs a tap has to be seen.
+     */
+    val recoveryNotificationChannelId: String = "trackit_recovery",
+    val recoveryNotificationChannelName: String = "Tracking alerts",
+    /**
      * Replace [notificationText] with a live upload-queue status while tracking:
      * `unsynced 42 · last upload 21m ago`.
      *
@@ -990,6 +1097,21 @@ public data class ServiceConfig(
      * Ignored entirely unless [showSyncStatusInNotification] is on.
      */
     val syncNotificationText: String = "unsynced {pending} · last upload {age}",
+    /**
+     * How often an open session reports where the battery went, minutes. `0` disables it.
+     *
+     * Each report is a [com.field360.tracker.domain.model.TrackerEvent.PowerReported]
+     * covering the window since the previous one: battery level and drain, how long the
+     * screen was on, and what the SDK itself spent — fixes, wake-lock time, one-shots,
+     * remote wakes, the cadence tier. It exists because "the app drains 10 % an hour" is
+     * unanswerable from points alone: a battery percentage is the whole device, and the
+     * one number that separates the SDK's share from the user's is screen-on time.
+     *
+     * Carried by `fieldtrack-sync`'s log channel at `INFO`, so it rides the scheduled log
+     * upload and never causes one. Emitted from the supervision loop, so on a device that
+     * sleeps between fixes a window can run past this — the report states its own length.
+     */
+    val powerReportIntervalMin: Int = 15,
 )
 
 @Serializable
@@ -1022,7 +1144,10 @@ public enum class TrackingMode {
     /** Stream at 60 s always; the filter does all thinning. Highest fidelity and battery. */
     CONTINUOUS,
 
-    /** Stream while moving with adaptive cadence, heartbeat-only while stationary. */
+    /**
+     * Stream while moving with adaptive cadence; while parked, slow to
+     * [GeolocationConfig.stationaryIntervalMs] and let the filter keep only the heartbeat.
+     */
     ADAPTIVE,
 
     /** Location fully off while stationary. Lowest battery, coarsest stop timing. */
@@ -1048,13 +1173,18 @@ public enum class WakeLockPolicy {
     NONE,
 
     /**
-     * **Default.** Take the lock for `wakeLockMs` on each delivered fix and let the timeout
-     * release it.
+     * **Default.** Take the lock on each delivered fix and let the timeout release it.
      *
      * Holds the CPU exactly where the work is — long enough to run the acceptance pipeline
      * and write the row — and lets the device sleep in between. At the 60 s default cadence
      * with the 20 s default hold that is roughly a third of the wall clock, falling further
      * as the tier slows.
+     *
+     * The hold is `wakeLockMs` or a third of the cadence tier that produced the fix,
+     * whichever is shorter (never under two seconds). Without that cap a 20 s hold re-armed
+     * by every fix of a 12 s vehicular tier, a 4 s turn burst or a host's 15 s base interval
+     * never lapsed at all, and `PER_FIX` was [CONTINUOUS] under another name. One-shot and
+     * backstop fixes belong to no tier and keep the full `wakeLockMs`.
      *
      * What it gives up: `HealthLoop` and the motion tick run on coroutine timers, not
      * alarms, so between fixes they can drift late by however long the device stays down.

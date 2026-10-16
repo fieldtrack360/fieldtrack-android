@@ -11,7 +11,7 @@ plugins {
 
 /**
  * FCM remote wake (`SampleMessagingService` -> `Tracker.wake`) needs a Firebase project.
- * Drop that project's `google-services.json` into `sample-android/` to turn it on.
+ * Drop that project's `google-services.json` into `sample-android/` to turn it on.8
  *
  * Applied only when the file exists, so the sample still builds for anyone without one.
  * Without it Firebase never initialises: no token, no messages, and the service is inert.

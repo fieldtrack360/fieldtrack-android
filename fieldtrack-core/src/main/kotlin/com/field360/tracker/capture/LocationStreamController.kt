@@ -1,5 +1,6 @@
 package com.field360.tracker.capture
 
+import com.field360.tracker.GeolocationConfig
 import com.field360.tracker.TrackerConfig
 import com.field360.tracker.TrackingMode
 import com.field360.tracker.sdkLog
@@ -30,6 +31,10 @@ import kotlinx.coroutines.withTimeoutOrNull
  * vehicle is measurably turning, cadence drops again to `turnBurstIntervalMs`. Adaptive
  * cadence is a guess about the whole drive; this spends the battery only where the
  * geometry actually is (EC-45).
+ *
+ * A fourth sits below the base interval: the parked tier, in `ADAPTIVE` only, for a device
+ * the motion layer has judged parked. It is the slowest request and the first one any
+ * faster tier displaces — see `GeolocationConfig.stationaryIntervalMs`.
  *
  * Restarts only on an actual cadence *change* — tearing the request down and rebuilding
  * it on every motion event would cost more than the extra samples buy. That guard is why
@@ -109,6 +114,13 @@ internal class LocationStreamController(
     private val turnRequests = java.util.EnumSet.noneOf(TurnSource::class.java)
 
     /**
+     * The motion layer says the device is parked — see [setParked]. Whether that changes
+     * the request is [LocationRequests.parkedTier]'s decision, not this flag's.
+     */
+    @Volatile
+    private var parked: Boolean = false
+
+    /**
      * A hard block on registering the request at all, owned by [CaptureGate].
      *
      * Not merely "stopped": every cadence path here ends in [restart], and two of them —
@@ -125,12 +137,46 @@ internal class LocationStreamController(
 
     override val isSuspended: Boolean get() = suspended
 
+    /** The interval the registered request asks for; `null` with no stream registered. */
+    val cadenceMs: Long?
+        get() = config?.takeIf { isRunning }?.let { requestKey(it).second }
+
+    /** True while the registered request is the parked tier rather than the base one. */
+    val isParkedTier: Boolean
+        get() = config?.takeIf { isRunning }?.let { requestConfig(it) !== it.geolocation } == true
+
+    /**
+     * Whether this stream is demonstrably delivering: registered, not suspended, and its
+     * newest raw fix no older than its own request explains — one interval plus the batch
+     * window, plus [LIVENESS_SLACK_MS] for a provider running a little behind.
+     *
+     * What `Tracker.wake` and the backstop ask before forcing a high-accuracy one-shot. Both
+     * exist for a stream that has stopped; asked of one that has not, the forced fix is a
+     * second GNSS session landing in the same pipeline as the stream's own, which judges it
+     * the same way — and on a parked device rejects it the same way. Field logs had the
+     * server waking parked devices every three minutes, and 98 % of those wakes found the
+     * service already running.
+     *
+     * `false` whenever there is any doubt — no fix yet this session, no stream, an outage —
+     * so the one-shot still happens everywhere it used to be needed.
+     *
+     * @param lastRawFixAgeMs age of the newest raw fix, as `Watchdog.rawFixAgeMs`.
+     */
+    fun isDelivering(lastRawFixAgeMs: Long?): Boolean {
+        val age = lastRawFixAgeMs ?: return false
+        if (suspended || !isRunning) return false
+        val active = config ?: return false
+        val (geolocation, interval) = requestKey(active)
+        return age <= interval + LocationRequests.batchWindowFor(geolocation, interval) + LIVENESS_SLACK_MS
+    }
+
     fun start(config: TrackerConfig, vehicular: Boolean = false) {
         this.config = config
         this.vehicular = vehicular
         this.vehicularParked = false
         this.turnRequests.clear()
         this.turning = false
+        this.parked = false
         // A new session starts unblocked; `CaptureGate.arm` re-evaluates immediately after
         // and re-latches if the device is still in an outage.
         this.suspended = false
@@ -193,7 +239,7 @@ internal class LocationStreamController(
         val active = config ?: return
         if (this.turning == turning) return
 
-        val before = LocationRequests.intervalFor(active.geolocation, vehicular, this.turning)
+        val before = requestKey(active)
         // The field is recorded before the guards, never after. A guarded early return
         // that left it stale would hand the next restart a tier the detector no longer
         // asks for — a burst that outlives the bend that armed it.
@@ -207,7 +253,7 @@ internal class LocationStreamController(
         // request is byte-identical — and each needless teardown re-arms
         // waitForAccurateLocation, holding back fixes exactly where the 1 Hz feed
         // matters most (SMOOTH-NAV-PLAN Phase 1).
-        if (LocationRequests.intervalFor(active.geolocation, vehicular, turning) == before) return
+        if (requestKey(active) == before) return
 
         sdkLog { logger.d(TAG, "Cadence -> ${if (turning) "turn burst" else "steady"}") }
         restart()
@@ -222,21 +268,64 @@ internal class LocationStreamController(
         if (this.vehicular == vehicular) return
         if (!active.geolocation.adaptiveCadence) return
 
-        val before = LocationRequests.intervalFor(active.geolocation, this.vehicular, turning)
+        val before = requestKey(active)
         this.vehicular = vehicular
         // Same guard as setTurning: an identical request is never restarted (navigation
         // outranks the tiers, and a turn burst already outranks vehicular).
-        if (LocationRequests.intervalFor(active.geolocation, vehicular, turning) == before) return
+        if (requestKey(active) == before) return
 
         sdkLog { logger.d(TAG, "Cadence -> ${if (vehicular) "vehicular" else "normal"}") }
         restart()
     }
 
     /**
+     * Called by [com.field360.tracker.motion.MotionController] when the device is parked,
+     * and with `false` when it moves off — see [GeolocationConfig.stationaryIntervalMs].
+     *
+     * A no-op unless the request actually changes, the same rule as [setVehicular]. That
+     * covers every case where the tier does not apply: `CONTINUOUS` and `MOTION_ONLY`,
+     * navigation, a tier configured off, and a faster tier still in force — the parked
+     * request is only ever the slowest one, so it waits until nothing outranks it.
+     *
+     * Recorded even with no stream registered, so a stream `CaptureGate` resumes after an
+     * outage that began while parked comes back on the parked tier. [start] clears it: a new
+     * session, or a revived one, has to be judged parked again.
+     */
+    override fun setParked(parked: Boolean) {
+        val active = config ?: return
+        if (this.parked == parked) return
+
+        val before = requestKey(active)
+        this.parked = parked
+        if (!isRunning) return
+        if (requestKey(active) == before) return
+
+        sdkLog { logger.d(TAG, "Cadence -> ${if (parked) "parked" else "base"}") }
+        restart()
+    }
+
+    /**
+     * The config the request is built from: the parked tier's when it applies and nothing
+     * faster is in force, the host's own otherwise.
+     */
+    private fun requestConfig(active: TrackerConfig): GeolocationConfig =
+        (if (parked && !vehicular && !turning) LocationRequests.parkedTier(active) else null)
+            ?: active.geolocation
+
+    /**
+     * Everything the registered request is built from. Equal keys build identical requests,
+     * which is the whole test every cadence path applies before paying for a restart.
+     */
+    private fun requestKey(active: TrackerConfig): Pair<GeolocationConfig, Long> {
+        val geolocation = requestConfig(active)
+        return geolocation to LocationRequests.intervalFor(geolocation, vehicular, turning)
+    }
+
+    /**
      * In `MOTION_ONLY` the stream is genuinely switched off while stationary — that is
-     * the mode's entire point. `ADAPTIVE` keeps it running and lets the filter thin,
-     * because the heartbeat is what self-corrects a device whose wake paths all failed
-     * (EC-57).
+     * the mode's entire point. `ADAPTIVE` keeps it running, slowed to the parked tier, and
+     * lets the filter thin, because the heartbeat is what self-corrects a device whose wake
+     * paths all failed (EC-57).
      */
     override fun onStationary() {
         val active = config ?: return
@@ -247,6 +336,11 @@ internal class LocationStreamController(
             stop()
             return
         }
+
+        // First, while a faster tier may still be in force: recording it then is a no-op
+        // on the request, and whichever of the two drops below lands directly on the
+        // parked tier — one rebuild instead of one per tier on the way down.
+        setParked(true)
 
         // A parked vehicle is not turning, whatever the last fix said. Dropped first and
         // on its own path, because `setVehicular` returns early when the vehicular tier
@@ -262,6 +356,12 @@ internal class LocationStreamController(
 
     override fun onMoving() {
         val active = config ?: return
+        // Off the parked tier before anything else, and even mid-outage: a stream that
+        // `CaptureGate` resumes later must come back at the moving cadence, and nothing
+        // else will clear the flag once the machine is already MOVING. The base interval
+        // is also what measures whether this move is vehicular.
+        setParked(false)
+
         // Checked before `start`, because `start` clears the latch — it is the entry point
         // for a *new* session, and motion is not a new session. A move detected during an
         // outage must not be able to unblock capture; only `CaptureGate` may.
@@ -340,6 +440,7 @@ internal class LocationStreamController(
         vehicularParked = false
         turnRequests.clear()
         turning = false
+        parked = false
         // Cleared with the rest of the session state: a suspension belongs to the session
         // that was interrupted, and carrying it into the next `start()` would leave the
         // new one dead on arrival.
@@ -385,8 +486,8 @@ internal class LocationStreamController(
             // which request produced its fixes. Sampling the controller at consume time
             // instead would mislabel queued fixes across a flip and stamp one-shot and
             // backstop fixes with a tier they never had (SMOOTH-NAV-PLAN Phase 1).
-            val intervalMs = LocationRequests.intervalFor(active.geolocation, vehicular, turning)
-            locationSource.stream(active.geolocation, vehicular, turning).collect { batch ->
+            val (geolocation, intervalMs) = requestKey(active)
+            locationSource.stream(geolocation, vehicular, turning).collect { batch ->
                 // Whole batch, ascending. Reading only the last member is the defect
                 // that silently discards 4-6 fixes per Doze window (SOURCE-AUDIT A4).
                 batch.forEach { location ->
@@ -406,5 +507,13 @@ internal class LocationStreamController(
          * delays one cadence flip rather than stalling capture behind it.
          */
         const val FLUSH_TIMEOUT_MS = 2_000L
+
+        /**
+         * Allowance on top of [isDelivering]'s own arithmetic: fused delivery jitters by a
+         * few seconds, and a cold receiver on the parked tier can spend most of a minute on
+         * a fix. Generous on purpose — erring long skips a one-shot the stream will cover
+         * within the minute anyway; erring short is the status quo.
+         */
+        const val LIVENESS_SLACK_MS = 60_000L
     }
 }

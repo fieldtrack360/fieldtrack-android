@@ -193,6 +193,23 @@ public class PermissionManager internal constructor(
     }
 
     /**
+     * The OEM's own autostart / background-activity screen for this device, or `null`.
+     *
+     * **The remedy for OEM kills that battery optimisation does not cover.** OPPO/realme
+     * (`o-kill`), Xiaomi (`OneKeyClean`) and vivo kill the process with the foreground
+     * service running, even when [batteryExemptionRequestIntent] has been granted; the
+     * switch that stops it lives in the OEM's security app. Point the user at it during
+     * onboarding on those brands, and tell them what to flip there: Autostart on, and
+     * battery / background activity set to "No restrictions" or "Allow".
+     *
+     * Needs no permission. Every candidate is resolved before it is returned, so a
+     * non-null intent is safe to launch; `null` means this manufacturer has no known
+     * screen or the ROM moved it — fall back to [appSettingsIntent]. There is no way to
+     * read the toggle's state back, so the host must track whether it has asked.
+     */
+    public fun oemBackgroundSettingsIntent(): Intent? = OemBackgroundSettings.intent(context)
+
+    /**
      * Whether the service heartbeat can use an **exact** alarm right now.
      *
      * This is more than timing. On API 31+ an exact alarm is on the platform's allowlist

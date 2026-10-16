@@ -61,6 +61,12 @@ internal class MotionController(
      */
     private var anchorFenceArmed = false
 
+    /** Monotonic start of this session's motion clock — see [parkIfIdleSinceStart]. */
+    private var startedAtNanos = 0L
+
+    /** Whether [parkIfIdleSinceStart] has already parked the stream this session. */
+    private var idleParked = false
+
     val motionState: MotionState get() = state.motion
 
     /**
@@ -80,6 +86,8 @@ internal class MotionController(
         state = MotionStateMachine.State()
         lastPoint = null
         anchorFenceArmed = false
+        startedAtNanos = clock.elapsedRealtimeNanos()
+        idleParked = false
 
         consumerJob?.cancel()
         consumerJob = scope.launch {
@@ -103,6 +111,7 @@ internal class MotionController(
         state = MotionStateMachine.State()
         lastPoint = null
         anchorFenceArmed = false
+        idleParked = false
     }
 
     /** Fed for every point the pipeline accepted. */
@@ -183,8 +192,10 @@ internal class MotionController(
     private fun handle(event: MotionEvent) {
         val active = config ?: return
 
-        val transition = machine.onEvent(state, event, clock.elapsedRealtimeNanos())
+        val nowNanos = clock.elapsedRealtimeNanos()
+        val transition = machine.onEvent(state, event, nowNanos)
         state = transition.state
+        if (event is MotionEvent.Tick) parkIfIdleSinceStart(active, nowNanos)
 
         // Emitted only on a real transition, so changePace(true) while already moving
         // is a genuine no-op (EC-59).
@@ -202,6 +213,27 @@ internal class MotionController(
             MotionState.STOP_PENDING -> streamController.onStopPending()
             MotionState.STOPPED -> Unit
         }
+    }
+
+    /**
+     * Parks the stream for a session that has sat in `STOPPED` for `stopTimeoutMin`.
+     *
+     * The machine reaches `STATIONARY` only from a stop it watched happen, so a session that
+     * opens on a parked device — or is revived on one after an OEM kill, which the field
+     * logs show up to twenty times a shift on OPPO and vivo — stays `STOPPED` until the user
+     * moves, and held the base cadence the whole time. Cadence only: the reported state
+     * stays `STOPPED`, because nothing was observed stopping, and the wake paths are already
+     * armed — significant motion at [start], the anchor fence at the first accepted fix.
+     *
+     * Once per session. Leaving `STOPPED` can only be a move, and [onEnterMoving] takes the
+     * stream off the tier through `onMoving`.
+     */
+    private fun parkIfIdleSinceStart(config: TrackerConfig, nowNanos: Long) {
+        if (idleParked || state.motion != MotionState.STOPPED) return
+        if (nowNanos - startedAtNanos < config.motion.stopTimeoutMin * NANOS_PER_MINUTE) return
+        idleParked = true
+        sdkLog { logger.d(TAG, "No movement since the session opened; parking the stream") }
+        streamController.setParked(true)
     }
 
     private fun onEnterMoving(config: TrackerConfig) {
@@ -249,5 +281,6 @@ internal class MotionController(
     private companion object {
         const val TAG = "MotionController"
         const val INBOX_CAPACITY = 64
+        const val NANOS_PER_MINUTE = 60_000_000_000L
     }
 }

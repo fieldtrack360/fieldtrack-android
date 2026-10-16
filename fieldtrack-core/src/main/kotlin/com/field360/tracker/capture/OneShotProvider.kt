@@ -36,6 +36,11 @@ internal class OneShotProvider(
     private val events: MutableSharedFlow<TrackerEvent>,
     private val logger: TrackLogger,
     private val providerState: ProviderStateMonitor,
+    /**
+     * Told each time a request actually goes to the provider — after the failure cap and
+     * the overlap guard, so it counts GNSS sessions rather than calls. Feeds `PowerAudit`.
+     */
+    private val onAttempt: () -> Unit = {},
 ) {
 
     private val mutex = Mutex()
@@ -52,10 +57,23 @@ internal class OneShotProvider(
             return null
         }
 
+        // With every provider off the request cannot succeed, only run out its deadline —
+        // field logs had one device spend 30 s on three of them inside 80 s, all ending
+        // `FIX_TIMEOUT gps=false`. Not a failure either: it says nothing about the
+        // receiver, and counting it would leave the cap spent when location comes back.
+        // Refreshed first, since a cold process's monitor has not looked yet and its
+        // default reads every provider as off.
+        providerState.refresh()
+        if (!providerState.state.value.canLocate()) {
+            sdkLog { logger.d(TAG, "One-shot skipped: location services are off") }
+            return null
+        }
+
         // Never queue behind an in-flight request; a coincident AR transition and
         // backstop tick should produce one fix, not two.
         if (!mutex.tryLock()) return null
         try {
+            onAttempt()
             val location = withTimeoutOrNull(config.geolocation.oneShotTimeoutMs) {
                 locationSource.oneShot(config.geolocation)
             }
@@ -89,7 +107,15 @@ internal class OneShotProvider(
 
             consecutiveFailures = 0
             val fix = fixMapper.map(location, config.geolocation.mockLocationPolicy) ?: return null
-            if (feedIngestor) ingestor.offer(fix)
+            if (feedIngestor) {
+                // The stream's batch first, so its fixes older than this one are queued ahead
+                // of it rather than landing a batch later and being dropped as out of order —
+                // see `FixIngestor.offerOutOfBand`, which holds this fix until they have.
+                // Bounded like the stream's own pre-teardown flush, and best-effort the same
+                // way: a provider that cannot flush costs only the fixes it would have lost.
+                withTimeoutOrNull(FLUSH_TIMEOUT_MS) { runCatching { locationSource.flush() } }
+                ingestor.offerOutOfBand(fix)
+            }
             return fix
         } finally {
             mutex.unlock()
@@ -104,5 +130,8 @@ internal class OneShotProvider(
     private companion object {
         const val TAG = "OneShotProvider"
         const val MAX_CONSECUTIVE_FAILURES = 3
+
+        /** Same ceiling as `LocationStreamController.FLUSH_TIMEOUT_MS`, for the same reason. */
+        const val FLUSH_TIMEOUT_MS = 2_000L
     }
 }

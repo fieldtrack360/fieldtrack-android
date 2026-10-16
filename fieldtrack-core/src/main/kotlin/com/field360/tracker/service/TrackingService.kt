@@ -29,6 +29,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.plus
@@ -396,11 +400,15 @@ public class TrackingService : LifecycleService() {
     /** @return false if the OS refused; the service has already stopped itself. */
     private fun promoteToForeground(): Boolean = try {
         postForegroundNotification()
+        recordPromotion(promoted = true)
         reportPromotionLatency()
         // The service is genuinely up, so whatever losing streak got us here is over.
         // Without this the backoff would carry a previous failure's attempt count into the
         // next real outage and give it a 4-minute delay it never earned.
         ServiceRestorer.reset()
+        // Whichever route got the service back — the user's tap, a wake, a retry that
+        // landed in an allowlist window — the prompt to tap is now stale.
+        RecoveryNotification.cancel(applicationContext)
         true
     } catch (e: Exception) {
         // Two distinct failures, both real:
@@ -419,6 +427,7 @@ public class TrackingService : LifecycleService() {
         // opens WorkManager's own database on this thread; on a cold start that is exactly
         // the kind of delay the timer is measuring.
         stopSelf()
+        recordPromotion(promoted = false)
 
         sdkWarn { logger.w(TAG, "startForeground(location) refused: ${e.message}") }
         events.tryEmit(TrackerEvent.Error(ErrorCode.FGS_START_REFUSED, e.message.orEmpty()))
@@ -442,6 +451,10 @@ public class TrackingService : LifecycleService() {
         // of a session that has already closed resolves to a no-op there, and
         // `SessionTeardown` cancels the unique work by name regardless.
         ServiceRestorer.request(applicationContext)
+
+        // The restorer's retries are background starts too, and on the devices that refused
+        // this one they are refused the same way. The tap is the start the platform allows.
+        RecoveryNotification.show(applicationContext, cachedServiceConfig())
         false
     }
 
@@ -535,34 +548,12 @@ public class TrackingService : LifecycleService() {
      * post fail, which fails `startForeground`, which stops the service and ends the
      * session. Said out loud in the log so the mistake is findable.
      */
-    // getIdentifier is discouraged because a compile-time R constant is faster and
-    // verifiable — and it is unavailable here by construction. The icon belongs to the
-    // HOST's resource table, which this module cannot reference, and the config carrying
-    // it is serialized to disk, where an id would not survive the next R regeneration.
-    // Once per service start, off any hot path.
-    @SuppressLint("DiscouragedApi")
     private fun resolveSmallIcon(resName: String?): Int {
         if (resName.isNullOrBlank()) return DEFAULT_SMALL_ICON
-
-        // "ic_stat_track", "drawable/ic_stat_track" and "com.host.app:drawable/ic_stat_track"
-        // are all things a host will reasonably write, so accept all three. Qualified forms
-        // carry their own type, bare ones are looked up as a drawable and then a mipmap.
-        val qualified = '/' in resName || ':' in resName
-        val id = runCatching {
-            if (qualified) {
-                resources.getIdentifier(resName, null, packageName)
-            } else {
-                resources.getIdentifier(resName, "drawable", packageName)
-                    .takeIf { it != 0 }
-                    ?: resources.getIdentifier(resName, "mipmap", packageName)
-            }
-        }.getOrDefault(0)
-
-        if (id == 0) {
+        return resolveHostIcon(this, resName) ?: run {
             sdkWarn { logger.w(TAG, "notificationSmallIconResName '$resName' not found; using default") }
-            return DEFAULT_SMALL_ICON
+            DEFAULT_SMALL_ICON
         }
-        return id
     }
 
     public companion object {
@@ -575,6 +566,26 @@ public class TrackingService : LifecycleService() {
         @Volatile
         internal var running: Boolean = false
             private set
+
+        /**
+         * The outcome of the newest `startForeground` attempt, numbered so a caller can wait
+         * for the first one after its own [start].
+         *
+         * [start] returning true means the platform *queued* the command, not that the
+         * service came up: on API 34+ a location-typed service can still be refused at
+         * `startForeground`, after the start call has returned. Field logs had wakes
+         * reporting `REVIVED` immediately followed by that refusal. See
+         * `reviveTrackingService`, the reader.
+         */
+        private val promotionOutcomes = MutableStateFlow(Promotion(seq = 0L, promoted = false))
+        internal val promotions: StateFlow<Promotion> = promotionOutcomes.asStateFlow()
+
+        private fun recordPromotion(promoted: Boolean) {
+            promotionOutcomes.update { Promotion(seq = it.seq + 1, promoted = promoted) }
+        }
+
+        /** One `startForeground` attempt: the [seq]-th since process start, and whether it held. */
+        internal data class Promotion(val seq: Long, val promoted: Boolean)
 
         internal const val TAG = "TrackingService"
         internal const val NOTIFICATION_ID = 8_301
@@ -679,6 +690,10 @@ public class TrackingService : LifecycleService() {
                     graph.events.tryEmit(
                         TrackerEvent.Error(ErrorCode.FGS_START_REFUSED, e.message.orEmpty()),
                     )
+                    // Here rather than in each caller: all six would need it, and the ones
+                    // that ignore this return value are exactly the background paths most
+                    // likely to be refused. See [RecoveryNotification].
+                    RecoveryNotification.show(context, config)
                     false
                 }
             }
@@ -763,6 +778,37 @@ public class TrackingService : LifecycleService() {
             return runCatching { context.startService(intent) }.getOrNull() != null
         }
     }
+}
+
+/**
+ * Looks a host-named icon up in the HOST's resource table, or null when it does not resolve.
+ *
+ * Shared by the ongoing notification and [RecoveryNotification], which must agree on what a
+ * name means. "ic_stat_track", "drawable/ic_stat_track" and
+ * "com.host.app:drawable/ic_stat_track" are all things a host will reasonably write, so all
+ * three are accepted. Qualified forms carry their own type; bare ones are looked up as a
+ * drawable and then a mipmap.
+ */
+// getIdentifier is discouraged because a compile-time R constant is faster and
+// verifiable — and it is unavailable here by construction. The icon belongs to the
+// HOST's resource table, which this module cannot reference, and the config carrying
+// it is serialized to disk, where an id would not survive the next R regeneration.
+// Once per post, off any hot path.
+@SuppressLint("DiscouragedApi")
+internal fun resolveHostIcon(context: Context, resName: String): Int? {
+    val resources = context.resources
+    val packageName = context.packageName
+    val qualified = '/' in resName || ':' in resName
+    val id = runCatching {
+        if (qualified) {
+            resources.getIdentifier(resName, null, packageName)
+        } else {
+            resources.getIdentifier(resName, "drawable", packageName)
+                .takeIf { it != 0 }
+                ?: resources.getIdentifier(resName, "mipmap", packageName)
+        }
+    }.getOrDefault(0)
+    return id.takeIf { it != 0 }
 }
 
 /**

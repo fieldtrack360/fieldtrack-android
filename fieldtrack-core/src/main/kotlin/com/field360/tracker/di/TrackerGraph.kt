@@ -28,6 +28,7 @@ import com.field360.tracker.data.platform.AndroidBatteryProbe
 import com.field360.tracker.data.platform.AndroidClock
 import com.field360.tracker.data.platform.BatteryMonitor
 import com.field360.tracker.data.platform.AndroidLogger
+import com.field360.tracker.data.platform.PowerAudit
 import com.field360.tracker.data.platform.WakeLockController
 import com.field360.tracker.data.repository.ConfigRepositoryImpl
 import com.field360.tracker.data.repository.ConfigStore
@@ -186,7 +187,25 @@ internal class TrackerGraph private constructor(
      * the service configures the policy and releases on teardown, and [ingestor] takes the
      * lock on each delivered fix under `WakeLockPolicy.PER_FIX`.
      */
-    val wakeLocks: WakeLockController by lazy { WakeLockController(context, logger) }
+    val wakeLocks: WakeLockController by lazy { WakeLockController(context, logger, clock) }
+
+    /**
+     * The per-window battery accounting behind `TrackerEvent.PowerReported`. Reads the
+     * capture side through lambdas, resolved at report time, so building it pulls none of
+     * the capture graph into existence.
+     */
+    val powerAudit: PowerAudit by lazy {
+        PowerAudit(
+            context = context,
+            battery = batteryMonitor,
+            clock = clock,
+            wakeLockHeldMs = wakeLocks::takeHeldMs,
+            cadenceMs = { streamController.cadenceMs },
+            parkedTier = { streamController.isParkedTier },
+            motionState = { motionController.motionState },
+            powerSave = { providerStateMonitor.state.value.powerSaveMode },
+        )
+    }
 
     /**
      * Every decision constant lives in this one object, which is what makes PLAN.md §3
@@ -387,7 +406,10 @@ internal class TrackerGraph private constructor(
             integrityFeed = integrityFeed,
             integrityFlags = { integrityMonitor.flags },
             providerFlags = { providerStateMonitor.snapshotFlags },
-            onFixDelivered = wakeLocks::onFixDelivered,
+            onFixDelivered = { cadenceTierMs ->
+                wakeLocks.onFixDelivered(cadenceTierMs)
+                powerAudit.onFixDelivered()
+            },
         )
     }
 
@@ -400,7 +422,10 @@ internal class TrackerGraph private constructor(
     val captureStream: CaptureStream by lazy { streamController }
 
     val oneShotProvider: OneShotProvider by lazy {
-        OneShotProvider(locationSource, fixMapper, ingestor, events, logger, providerStateMonitor)
+        OneShotProvider(
+            locationSource, fixMapper, ingestor, events, logger, providerStateMonitor,
+            onAttempt = powerAudit::onOneShot,
+        )
     }
 
     /**
@@ -440,7 +465,7 @@ internal class TrackerGraph private constructor(
     val healthLoop: HealthLoop by lazy {
         HealthLoop(
             context, sessions, clock, events, watchdog, motionController, providerStateMonitor,
-            syncScheduler, logger, integrityMonitor, stopTracking,
+            syncScheduler, logger, integrityMonitor, stopTracking, powerAudit,
         )
     }
 

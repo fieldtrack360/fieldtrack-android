@@ -26,6 +26,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.launch
 import java.time.Instant
@@ -78,8 +79,11 @@ internal class FixIngestor(
      * [integrityFlags] and [providerFlags] are lambdas: this class is on the capture path
      * and must not gain the ability to reach into a platform service. Defaulted to a no-op
      * so a test can construct an ingestor without a `PowerManager` behind it.
+     *
+     * Handed the fix's cadence tier, `null` for a fix from no stream, because the hold is
+     * sized by it: a third of the tier, at most `wakeLockMs`.
      */
-    private val onFixDelivered: () -> Unit = {},
+    private val onFixDelivered: (cadenceTierMs: Long?) -> Unit = {},
 ) {
 
     /**
@@ -88,14 +92,42 @@ internal class FixIngestor(
      * mislabel every queued fix across a cadence flip and stamp one-shot/backstop/host
      * fixes with a tier they never had (SMOOTH-NAV-PLAN Phase 1).
      */
-    private data class Queued(val fix: TrackFix, val cadenceTierMs: Long?)
+    private data class Queued(
+        val fix: TrackFix,
+        val cadenceTierMs: Long?,
+        /** Offered through [offerOutOfBand]: settled against the stream before it is judged. */
+        val outOfBand: Boolean = false,
+    ) : Inbox
 
-    private val channel = Channel<Queued>(
+    /** What the consumer drains: a fix, or the deadline on a held out-of-band one. */
+    private sealed interface Inbox
+
+    /** The settle window of the out-of-band fix taken under [token] has run out. */
+    private data class Release(val token: Long) : Inbox
+
+    private val channel = Channel<Inbox>(
         capacity = CHANNEL_CAPACITY,
         onBufferOverflow = BufferOverflow.DROP_OLDEST,
     )
 
     private var consumerJob: Job? = null
+
+    /** The scope [start] was given, for scheduling [Release] — see [holdOutOfBand]. */
+    private var consumerScope: CoroutineScope? = null
+
+    /**
+     * An out-of-band fix waiting for the stream's backlog to land first — see
+     * [offerOutOfBand]. At most one; touched only by the consumer.
+     */
+    private var heldOutOfBand: Queued? = null
+
+    /**
+     * Names the current hold, so a [Release] scheduled for a hold that has since been
+     * settled by a stream fix cannot release the next one early. Never reset: a stale
+     * [Release] left in the channel by a previous session must not match this one's.
+     */
+    private var holdToken = 0L
+    private var releaseJob: Job? = null
     private var state: FilterState = FilterState()
     private var past: TrackPoint? = null
 
@@ -255,8 +287,30 @@ internal class FixIngestor(
         // woke the CPU to hand the fix over — and the whole point is to hold that window
         // open long enough for [consume] to run on its own dispatcher. Taking the lock
         // from the consumer would be taking it after the race it exists to win.
-        onFixDelivered()
+        onFixDelivered(cadenceTierMs)
         channel.trySend(Queued(fix, cadenceTierMs))
+    }
+
+    /**
+     * [offer] for a fix taken outside the stream — a one-shot or a backstop fix — while the
+     * stream may still be holding older ones.
+     *
+     * The stream is batched: its fixes reach this class up to two intervals after they were
+     * taken. A one-shot is not, so it can arrive *ahead* of stream fixes older than itself.
+     * Judged on arrival, it advanced the clock, and every one of those stream fixes was then
+     * dropped as [Reasons.OUT_OF_ORDER] when its batch landed. Field logs had those drops
+     * landing within a fifth of a second of a remote wake, three to a batch — and a fourth
+     * in the same run would have reset the filter as a reboot.
+     *
+     * So this fix is held, not judged, until the stream catches up with it: every queued
+     * stream fix older than it is judged first, the first one as new or newer releases it
+     * ahead of itself, and if none arrives within [OUT_OF_BAND_SETTLE_MS] it is judged
+     * alone. The caller flushes the provider before offering, which is what makes the
+     * backlog arrive inside that window rather than a batch later.
+     */
+    fun offerOutOfBand(fix: TrackFix) {
+        onFixDelivered(null)
+        channel.trySend(Queued(fix, cadenceTierMs = null, outOfBand = true))
     }
 
     /**
@@ -351,9 +405,14 @@ internal class FixIngestor(
         // fix and is only ever touched from the single consumer afterwards.
         liveTrack.start(session.id)
 
+        // A hold belongs to the session it was offered in, for the reason [heldAnchor] does.
+        heldOutOfBand = null
+        releaseJob?.cancel()
+        consumerScope = scope
+
         consumerJob?.cancel()
         consumerJob = scope.launch {
-            for (queued in channel) consume(queued)
+            for (item in channel) route(item)
         }
     }
 
@@ -361,9 +420,56 @@ internal class FixIngestor(
     fun stop() {
         consumerJob?.cancel()
         consumerJob = null
+        releaseJob?.cancel()
+        releaseJob = null
+        heldOutOfBand = null
         session = null
         store.currentSessionId = null
         liveTrack.stop()
+    }
+
+    /**
+     * Puts a held out-of-band fix back in time order with the stream — see [offerOutOfBand].
+     * Everything else goes straight to [consume].
+     */
+    private suspend fun route(item: Inbox) {
+        when (item) {
+            is Release -> if (item.token == holdToken) releaseOutOfBand()
+            is Queued -> when {
+                item.outOfBand -> {
+                    // Two in one window: the first has waited long enough, and holding both
+                    // would mean ordering them against each other as well as the stream.
+                    releaseOutOfBand()
+                    holdOutOfBand(item)
+                }
+                else -> {
+                    val held = heldOutOfBand
+                    if (held != null && item.fix.elapsedRealtimeNanos >= held.fix.elapsedRealtimeNanos) {
+                        releaseOutOfBand()
+                    }
+                    consume(item)
+                }
+            }
+        }
+    }
+
+    private fun holdOutOfBand(queued: Queued) {
+        heldOutOfBand = queued
+        val token = ++holdToken
+        // Through the channel rather than consumed from this job, so the deadline is judged
+        // on the consumer like everything else and lands behind whatever is already queued.
+        releaseJob = consumerScope?.launch {
+            delay(OUT_OF_BAND_SETTLE_MS)
+            channel.trySend(Release(token))
+        }
+    }
+
+    private suspend fun releaseOutOfBand() {
+        val held = heldOutOfBand ?: return
+        heldOutOfBand = null
+        releaseJob?.cancel()
+        releaseJob = null
+        consume(held)
     }
 
     private suspend fun consume(queued: Queued) {
@@ -590,6 +696,14 @@ internal class FixIngestor(
 
     private companion object {
         const val CHANNEL_CAPACITY = 256
+
+        /**
+         * How long an out-of-band fix waits for older stream fixes — see [offerOutOfBand].
+         * The flush before it has already handed the backlog to the stream's collector, so
+         * this only has to cover that collector being scheduled; it matches the stream's
+         * own pre-teardown flush ceiling.
+         */
+        const val OUT_OF_BAND_SETTLE_MS = 2_000L
         val DATE_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd")
         const val NANOS_PER_MS = 1_000_000L
 

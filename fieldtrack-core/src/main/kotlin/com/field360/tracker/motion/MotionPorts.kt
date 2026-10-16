@@ -89,4 +89,11 @@ internal interface CaptureStream {
 
     fun onStationary()
     fun setVehicular(vehicular: Boolean)
+
+    /**
+     * The device is parked without the machine having passed through `STATIONARY` — a
+     * session that opened, or was revived, where it then stayed. [onStationary] covers the
+     * ordinary case and [onMoving] ends both.
+     */
+    fun setParked(parked: Boolean)
 }

@@ -185,6 +185,20 @@ class CaptureLog(context: Context) {
                 "percent=${event.battery.percent} charging=${event.battery.isCharging} " +
                     "source=${event.battery.powerSource}",
             )
+            // Every field: a capture file is where a battery complaint gets settled, and the
+            // screen-on time beside the SDK's own counts is the half that settles it.
+            is TrackerEvent.PowerReported -> with(event.report) {
+                line(
+                    now,
+                    "POWER",
+                    "windowMs=$windowMs percent=$batteryPercent drop=$batteryPercentDrop " +
+                        "drainMa=$drainMa pctPerHour=$drainPercentPerHour plugged=$pluggedDuringWindow " +
+                        "screenOnMs=$screenOnMs powerSave=$powerSaveMode fixes=$fixesDelivered " +
+                        "wakeLockMs=$wakeLockHeldMs oneShots=$oneShotFixes remoteWakes=$remoteWakes " +
+                        "skipped=$remoteWakeOneShotsSkipped cadenceMs=$cadenceMs parked=$parkedTier " +
+                        "motion=$motionState",
+                )
+            }
             // Every signal, not just the blocking ones: a capture taken on a device that
             // was merely warned about is exactly the file you want to read afterwards.
             is TrackerEvent.IntegrityChange -> line(

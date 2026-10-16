@@ -219,8 +219,8 @@ class SampleApplication : Application() {
             // 15 s / 5 s rather than the SDK's 60 s / 30 s: the sample is a diagnostic and
             // a sparse stream makes every other layer harder to read. intervalMs must stay
             // >= fastestIntervalMs (EC-120).
-            .intervalMs(15_000)
-            .fastestIntervalMs(5_000)
+            .intervalMs(60_000)
+            .fastestIntervalMs(20_000)
             // Batching off. It was 60 s, which the tier clamp turns into a 24-30 s window
             // the OS is entitled to sit on before waking the app — so fixes arrive in
             // clumps, the turn burst arms after the corner it was meant to sample, and the
@@ -247,6 +247,13 @@ class SampleApplication : Application() {
             .navigationMode(false)
             .navigationIntervalMs(1_000)
             .navigationFastestIntervalMs(500)
+            // The parked tier: once the motion layer says the device is parked, the stream
+            // drops from the 15 s base to one fix every five minutes and the receiver gets
+            // to power down. Set it to 0 to watch the old behaviour — a parked phone held
+            // at the base interval all shift.
+            .stationaryIntervalMs(300_000)
+            // null = the parked request keeps desiredAccuracy (HIGH above).
+            .stationaryAccuracy(null)
             .oneShotTimeoutMs(30_000)
             // FLAG stores mock fixes with a flag rather than dropping them, so an emulated
             // route is still visible in the overlay. REJECT is the production choice.
@@ -324,6 +331,9 @@ class SampleApplication : Application() {
             // is legal and gives a static string. The title is stated rather than left null
             // so the shade says which of the two states is on screen.
             .syncNotification("FieldTrack  · upload", "unsynced {pending} · last upload {age}")
+            // A `POWER` line in the capture log every fifteen minutes: battery drain beside
+            // screen-on time and the SDK's own fixes, wake-lock time and one-shots.
+            .powerReportIntervalMin(15)
 
             // ── persistence ─────────────────────────────────────────────────
             .maxDaysToPersist(7)

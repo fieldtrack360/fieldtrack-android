@@ -45,6 +45,13 @@ internal class Watchdog(
     }
 
     /**
+     * Age of the newest raw fix this session, ms, on the same clock liveness is judged on;
+     * `null` before the first one. Read by `LocationStreamController.isDelivering`.
+     */
+    fun rawFixAgeMs(): Long? =
+        lastRawFixElapsedNanos?.let { (clock.elapsedRealtimeNanos() - it) / NANOS_PER_MILLI }
+
+    /**
      * @param serviceRunning whether the foreground service is currently up.
      * @param hasOpenSession whether a session is open and therefore *should* be tracking.
      * @return the action the caller should take, already throttled.

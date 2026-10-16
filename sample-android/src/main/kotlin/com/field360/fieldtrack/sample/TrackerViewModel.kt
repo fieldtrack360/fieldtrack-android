@@ -1062,6 +1062,12 @@ class TrackerViewModel(
             TrackerEvent.CaptureResumed -> "RESUME  capture re-armed"
             is TrackerEvent.BatteryChange ->
                 "BATTERY ${event.battery.percent}% charging=${event.battery.isCharging}"
+            is TrackerEvent.PowerReported -> with(event.report) {
+                "POWER   ${windowMs / 60_000}m ${batteryPercent ?: "?"}% " +
+                    "${drainPercentPerHour?.let { "%.1f%%/h".format(it) } ?: "-"} " +
+                    "screen=${screenOnMs / 60_000}m fixes=$fixesDelivered cadence=${cadenceMs ?: "off"}" +
+                    if (parkedTier) " parked" else ""
+            }
             // Waived is the normal reading here: the sample is installed debuggable, so the
             // integrity layer probes nothing. Seeing that stated is the point — an empty
             // findings list in a debug build is not a claim that the device is clean.

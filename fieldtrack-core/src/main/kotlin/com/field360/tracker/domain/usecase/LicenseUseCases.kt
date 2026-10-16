@@ -75,7 +75,7 @@ internal class CheckLicenseRevocationUseCase(
             // The floor applies even to a forced refresh, and it is the only thing
             // standing between "check on every app open" and a crash-looping app opening
             // sixty times a minute against a server that allows 120 across every IP.
-            if (cached.ageMs() < MIN_REFRESH_INTERVAL_MS) {
+      /*      if (cached.ageMs() < MIN_REFRESH_INTERVAL_MS) {
                 sdkLog { logger.d(API_TAG, "checked ${cached.ageMs()}ms ago — no request") }
                 return cached.verdict.result(fromCache = true)
             }
@@ -84,7 +84,7 @@ internal class CheckLicenseRevocationUseCase(
                 sdkLog { logger.d(API_TAG, "cache fresh ($status) — no request") }
                 return cached.verdict.result(fromCache = true)
             }
-
+*/
             sdkLog {
                 val why = if (forceRefresh) "forced" else "cache stale"
                 logger.d(API_TAG, "$why ($status) — rechecking")

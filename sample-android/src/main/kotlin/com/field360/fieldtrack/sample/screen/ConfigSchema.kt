@@ -110,6 +110,26 @@ private inline fun <reified E : Enum<E>> choice(
     set = { config, value -> set(config, enumValueOf<E>(value)) },
 )
 
+/**
+ * An enum that may be `null`, offered as one more option. [INHERIT] names what `null` means
+ * for every field that uses this — take the value from elsewhere — rather than a blank row.
+ */
+private inline fun <reified E : Enum<E>> nullableChoice(
+    key: String,
+    hint: String = "",
+    noinline get: (TrackerConfig) -> E?,
+    crossinline set: (TrackerConfig, E?) -> TrackerConfig,
+) = ChoiceField(
+    key = key,
+    label = key,
+    hint = hint,
+    options = listOf(INHERIT) + enumValues<E>().map { it.name },
+    get = { config -> get(config)?.name ?: INHERIT },
+    set = { config, value -> set(config, if (value == INHERIT) null else enumValueOf<E>(value)) },
+)
+
+private const val INHERIT = "INHERIT"
+
 private fun longField(
     key: String,
     hint: String = "",
@@ -308,6 +328,18 @@ fun configGroups(): List<ConfigGroup> = listOf(
                 "must be faster than the tier it accelerates",
                 { it.geolocation.turnBurstIntervalMs },
                 { c, v -> c.copy(geolocation = c.geolocation.copy(turnBurstIntervalMs = v)) },
+            ),
+            longField(
+                "stationaryIntervalMs",
+                "ADAPTIVE parked tier. <= intervalMs (0 too) keeps the base interval",
+                { it.geolocation.stationaryIntervalMs },
+                { c, v -> c.copy(geolocation = c.geolocation.copy(stationaryIntervalMs = v)) },
+            ),
+            nullableChoice<DesiredAccuracy>(
+                "stationaryAccuracy",
+                "parked-tier priority. INHERIT = desiredAccuracy",
+                { it.geolocation.stationaryAccuracy },
+                { c, v -> c.copy(geolocation = c.geolocation.copy(stationaryAccuracy = v)) },
             ),
             longField(
                 "oneShotTimeoutMs",
@@ -640,6 +672,12 @@ fun configGroups(): List<ConfigGroup> = listOf(
                 "upload queue in the subtitle and body. Title untouched. Diagnostic",
                 { it.service.showSyncStatusInNotification },
                 { c, v -> c.copy(service = c.service.copy(showSyncStatusInNotification = v)) },
+            ),
+            intField(
+                "powerReportIntervalMin",
+                "battery + screen + SDK cost per window. 0 disables",
+                { it.service.powerReportIntervalMin },
+                { c, v -> c.copy(service = c.service.copy(powerReportIntervalMin = v)) },
             ),
             nullableStringField(
                 "syncNotificationSubText",

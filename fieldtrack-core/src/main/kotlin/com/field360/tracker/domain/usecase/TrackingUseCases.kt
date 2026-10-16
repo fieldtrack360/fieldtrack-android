@@ -33,6 +33,7 @@ import com.field360.tracker.motion.StepCorroborator
 import com.field360.tracker.motion.StillnessMonitor
 import com.field360.tracker.permission.PermissionManager
 import com.field360.tracker.permission.ProviderStateMonitor
+import com.field360.tracker.service.RecoveryNotification
 import com.field360.tracker.service.ServiceHeartbeat
 import com.field360.tracker.service.ServiceRestorer
 import com.field360.tracker.service.TrackingService
@@ -367,6 +368,9 @@ internal class SessionTeardown(
         // hand the *next* session's first refusal a delay it did not earn.
         ServiceHeartbeat.cancel(context)
         ServiceRestorer.reset()
+        // A tap-to-resume prompt left up would start the service for a session that no
+        // longer exists. The user's swipe belonged to this session; the next one prompts.
+        RecoveryNotification.cancel(context, clearDismissal = true)
 
         // Closed BEFORE the service is told to stop, which is the reverse of the original
         // order and the reason a stopped session could come back. Every resurrection path

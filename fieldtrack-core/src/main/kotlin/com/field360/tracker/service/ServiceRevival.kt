@@ -9,7 +9,9 @@ import com.field360.tracker.domain.model.WakeResult
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Brings the foreground service back when the OS woke this process into existence and
@@ -63,8 +65,17 @@ internal fun BroadcastReceiver.reviveServiceIfNeeded(context: Context) {
  * Only for callers holding a background-FGS-start exemption. Anywhere else the start is
  * refused on API 31+ and this degrades to queueing [ServiceRestorer] — correct, but a
  * slower way to reach the same place.
+ *
+ * @param awaitPromotion wait, briefly, for the service's own `startForeground` before
+ *   answering, so a refusal there reads [WakeResult.REFUSED] rather than `REVIVED`. Only
+ *   `Tracker.wake` asks: its result goes back to a server deciding whether to push again,
+ *   while the receivers ignore it and should not hold their `goAsync` window for nothing.
  */
-internal suspend fun reviveTrackingService(appContext: Context, graph: TrackerGraph): WakeResult {
+internal suspend fun reviveTrackingService(
+    appContext: Context,
+    graph: TrackerGraph,
+    awaitPromotion: Boolean = false,
+): WakeResult {
     graph.sessions.current() ?: return WakeResult.NO_SESSION
     val config = graph.config.load() ?: TrackerConfig()
     if (!config.service.foregroundService) return WakeResult.DISABLED
@@ -76,6 +87,10 @@ internal suspend fun reviveTrackingService(appContext: Context, graph: TrackerGr
     // this wake's first rather than inheriting an earlier streak.
     ServiceRestorer.reset()
 
+    // Taken before the start, so the outcome waited for below is this start's or a later
+    // one's — never a promotion that had already happened.
+    val promotionsBefore = TrackingService.promotions.value.seq
+
     if (!TrackingService.start(appContext, config.service)) {
         graph.events.tryEmit(
             TrackerEvent.Diagnostic(
@@ -85,5 +100,24 @@ internal suspend fun reviveTrackingService(appContext: Context, graph: TrackerGr
         ServiceRestorer.request(appContext)
         return WakeResult.REFUSED
     }
-    return WakeResult.REVIVED
+    if (!awaitPromotion) return WakeResult.REVIVED
+
+    // The command was queued, which is not the service being up. On API 34+ a location-typed
+    // service can still be refused at `startForeground`, after `startForegroundService` has
+    // returned — field logs from an Infinix on API 36 had `remote wake: REVIVED` followed a
+    // moment later by `FGS_START_REFUSED`. The service handles that refusal
+    // itself (restore queued, tap-to-resume posted); what is decided here is only what the
+    // server is told. No outcome inside the window stays `REVIVED`: the command was
+    // accepted and nothing has said otherwise.
+    val outcome = withTimeoutOrNull(PROMOTION_WAIT_MS) {
+        TrackingService.promotions.first { it.seq > promotionsBefore }
+    }
+    return if (outcome?.promoted == false) WakeResult.REFUSED else WakeResult.REVIVED
 }
+
+/**
+ * How long [reviveTrackingService] waits for `startForeground`. Inside `Tracker.wake`'s own
+ * 8 s bound with room for the two disk reads before it; a cold start normally promotes in
+ * well under that, and the platform's own deadline for it is about ten seconds.
+ */
+private const val PROMOTION_WAIT_MS = 5_000L

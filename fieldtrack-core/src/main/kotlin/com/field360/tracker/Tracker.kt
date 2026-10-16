@@ -897,8 +897,10 @@ public class Tracker internal constructor(
          * - Service alive → forces a fix and an upload ([WakeResult.ALIVE]).
          * - Session open, service dead → starts the service ([WakeResult.REVIVED]); a
          *   high-priority FCM message is an API 31+ exemption for doing that from the
-         *   background. Refused → the counted restore path is queued
-         *   ([WakeResult.REFUSED]).
+         *   background. Refused — at the start call or at the service's own
+         *   `startForeground` — → the counted restore path is queued ([WakeResult.REFUSED]).
+         * - Session open, location services off → no fix and no start, only the upload
+         *   drain ([WakeResult.LOCATION_OFF]). A push cannot change that; stop pushing.
          * - No session → nothing ([WakeResult.NO_SESSION]). A wake never starts one.
          *
          * Blocks for one database read, bounded at a few seconds, so call it off the main
