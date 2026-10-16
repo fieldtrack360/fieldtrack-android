@@ -372,6 +372,14 @@ and validate the result. It covers every exported version, and a companion case 
 
 ### Fixed
 
+- **`MotionConfig.stopTimeoutMin`, `stationaryRadiusM` and `motionTriggerDelayMs` never
+  reached the motion state machine.** The graph built `MotionStateMachine()` once with no
+  arguments, so `STATIONARY` always came after 5 minutes, anchor drift was always judged
+  against 150 m, and a motion trigger was never delayed — whatever the host configured. The
+  `MotionQuality.DEGRADED` doubling of `stopTimeoutMin` was announced in a `Diagnostic` and
+  applied to the parked tier but not to `STATIONARY`. The machine is now built per session
+  from the resolved config. **Behaviour change** only for a host that set one of the three to
+  something other than its default; a negative `stopTimeoutMin` is treated as `0`.
 - **`WakeLockPolicy.PER_FIX` held the CPU continuously on any tier faster than `wakeLockMs`.**
   Each stream fix re-armed a 20 s hold, so the 12 s vehicular tier, the 4 s turn burst and a
   host's 15 s base interval never let it lapse — `PER_FIX` behaved as `CONTINUOUS` for every

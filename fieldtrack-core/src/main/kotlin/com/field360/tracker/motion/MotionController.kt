@@ -35,7 +35,6 @@ import kotlinx.coroutines.launch
  * state got wrong (SOURCE-AUDIT A6).
  */
 internal class MotionController(
-    private val machine: MotionStateMachine,
     private val streamController: CaptureStream,
     private val significantMotion: MotionWakeSource,
     private val stationaryFence: GeofenceRegistrar,
@@ -51,6 +50,17 @@ internal class MotionController(
     )
 
     private var consumerJob: Job? = null
+
+    /**
+     * Rebuilt in [start] from the session's resolved config, never shared from the graph.
+     *
+     * The machine's three tunables are constructor arguments, and the graph used to build
+     * it once with none — so `stopTimeoutMin`, `stationaryRadiusM` and `motionTriggerDelayMs`
+     * were documented, validated and persisted, and the machine ran on the geo defaults
+     * regardless. That included the `MotionQuality.DEGRADED` doubling `ResolveConfigUseCase`
+     * announces in a `Diagnostic`: the parked tier honoured it, `STATIONARY` did not.
+     */
+    private var machine = MotionStateMachine()
     private var state = MotionStateMachine.State()
     private var config: TrackerConfig? = null
     private var lastPoint: TrackPoint? = null
@@ -83,6 +93,13 @@ internal class MotionController(
 
     fun start(config: TrackerConfig) {
         this.config = config
+        machine = MotionStateMachine(
+            // Unvalidated, so floored: a negative timeout would commit every stop on the
+            // next tick, which is what 0 already means.
+            stopTimeoutMs = config.motion.stopTimeoutMin.coerceAtLeast(0) * MILLIS_PER_MINUTE,
+            stationaryRadiusM = config.motion.stationaryRadiusM.toDouble(),
+            motionTriggerDelayMs = config.motion.motionTriggerDelayMs,
+        )
         state = MotionStateMachine.State()
         lastPoint = null
         anchorFenceArmed = false
@@ -281,6 +298,7 @@ internal class MotionController(
     private companion object {
         const val TAG = "MotionController"
         const val INBOX_CAPACITY = 64
+        const val MILLIS_PER_MINUTE = 60_000L
         const val NANOS_PER_MINUTE = 60_000_000_000L
     }
 }

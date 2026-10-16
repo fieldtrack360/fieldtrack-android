@@ -52,7 +52,6 @@ import com.field360.tracker.domain.usecase.StartTrackingUseCase
 import com.field360.tracker.domain.usecase.StopTrackingUseCase
 import com.field360.traker.geo.filter.AcceptancePipeline
 import com.field360.traker.geo.filter.TrackerConstants
-import com.field360.traker.geo.motion.MotionStateMachine
 import com.field360.traker.geo.motion.TurnDetector
 import com.field360.traker.geo.port.Clock
 import com.field360.traker.geo.port.PointStore
@@ -213,7 +212,6 @@ internal class TrackerGraph private constructor(
      */
     val constants: TrackerConstants by lazy { TrackerConstants.Default }
     val pipeline: AcceptancePipeline by lazy { AcceptancePipeline(constants) }
-    val motionStateMachine: MotionStateMachine by lazy { MotionStateMachine() }
     val turnDetector: TurnDetector by lazy { TurnDetector(constants) }
 
     // ── storage ─────────────────────────────────────────────────────────────
@@ -451,7 +449,6 @@ internal class TrackerGraph private constructor(
 
     val motionController: MotionController by lazy {
         MotionController(
-            machine = motionStateMachine,
             streamController = captureStream,
             significantMotion = motionWakeSource,
             stationaryFence = geofenceRegistrar,
