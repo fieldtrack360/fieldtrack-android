@@ -29,10 +29,11 @@ import kotlin.math.sqrt
  *   [elapsedNanos], which advances only when a measurement is folded in: the difference
  *   between the two is precisely "fixes are arriving and being rejected", and that is not
  *   a signal blackout (EC-140a).
- * @property hardRejectRun consecutive fixes dropped by the two *unconditional* accuracy
+ * @property hardRejectRun consecutive fixes dropped by the *unconditional* accuracy
  *   gates — stage 1.5's network-fix test and stage 3.5's moving ceiling. Neither touches
  *   [consecutiveRejectCount], which belongs to the sigma gate, so before this field the
- *   run had no bound and no escape at all (EC-139a).
+ *   run had no bound and no escape at all (EC-139a). A session's held first fix counts
+ *   here too, and the same bound is what releases it (EC-50a).
  * @property origin net-displacement anchor. Movement is only published once net
  *   displacement from here passes the persistence test, which is what kills slow
  *   drift loops (EC-39).

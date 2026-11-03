@@ -372,6 +372,44 @@ and validate the result. It covers every exported version, and a companion case 
 
 ### Fixed
 
+- **A straight line mid-drive when the location stream went silent and nothing rebuilt it.**
+  Every path that re-registers the location request is a cadence change, and a stream that
+  delivers nothing produces no fixes to change the cadence. A turn burst whose expiry is judged
+  on fixes never expires. The watchdog reports `TRACKER_DEAD` only after `deadTrackerMovingMin`
+  (30 minutes, doubled under battery saver), and it only reports. A device log from 2026-11-02
+  showed the result: `MOVING` at the 4 s tier, battery saver on, 13 minutes with no fix (a
+  1.7 km chord on the map). The only thing that noticed was a server push, and only because the
+  server had stopped receiving pings. The health loop's 60 s watchdog tick now checks the
+  stream against its own request while `MOVING` or `STOP_PENDING`. When the stream's newest
+  fix is older than one interval plus the batch window plus 60 s, or the collector has died, it
+  re-registers the request (flushing the old one first) and forces one fix through the usual
+  one-shot path. Liveness is judged on the stream's own fixes, by capture time and before the
+  mapper's 60 s age gate, so the forced fix cannot mask the stall and a provider that delivers
+  only stale batches counts as stalled. A rebuilt request gets one full limit before it is
+  judged again. Repeat attempts back off 2, 4, 8 and then 15 minutes. The level survives a
+  brief recovery and is forgiven after 15 minutes without a rebuild. A parked device is never
+  rebuilt on a timer. Each attempt and each recovery is written to the diagnostic log as a
+  `Tracker` line: `Stream stall (MOVING): no stream fix for 95 s (limit 68 s, cadence 4 s),
+  newest fix 95 s old, last callback 3 s ago; re-registering, attempt 1` and `Stream recovered:
+  fix after 131 s silent, 1 re-registration(s)`. A recent last callback with an old newest fix
+  means the provider is delivering late batches and the age gate is dropping them. An old last
+  callback means the provider has gone quiet.
+- **A straight line at the start of a session, from a spot the device never was.** A session's
+  first fix was stored as `Init` with no check at all. On a cold start (a fresh process, battery
+  saver on, the receiver without a lock) that fix is often a Wi-Fi or cell centroid hundreds of
+  metres off. It became the first vertex, the filter's seed and the departure origin, and the
+  polyline drew one chord from it to wherever the real track began. Nothing ever removed it. A
+  vivo export showed the shape: process started at 04:15:39, session at 04:15:40, power save on
+  with location set to foreground-only. A first fix with `accuracy >= accuracyRecoveryTrust`
+  (25 m by default; it follows the accuracy meter) is now held as the new reason `Init Held`.
+  It is not stored and does not seed the filter. The hold shares the bound of the other
+  unconditional accuracy gates: once `maxHardRejectRun` (4) fixes in a row have been held, the
+  next fix is stored as `Init` whatever its accuracy, so a device that never meets the bar still
+  gets its first point. `maxHardRejectRun = 0` restores the old behaviour. A new session also no
+  longer inherits the previous session's filter row: that row's hard-reject run would have used
+  up the hold before the first fix, and its movement latch and velocity outlived the seed. A
+  resumed session still restores the row. **Behaviour change:** where the first fixes are coarse,
+  the first point arrives up to three fixes later.
 - **`MotionConfig.stopTimeoutMin`, `stationaryRadiusM` and `motionTriggerDelayMs` never
   reached the motion state machine.** The graph built `MotionStateMachine()` once with no
   arguments, so `STATIONARY` always came after 5 minutes, anchor drift was always judged

@@ -380,8 +380,14 @@ internal class FixIngestor(
         store.currentSessionId = session.id
         // Restored BEFORE the first fix is processed. Not optional — this is what stops
         // a post-process-death fix being blind-accepted wherever it lands (A2, EC-51).
-        state = store.loadFilterState() ?: FilterState()
+        val restored = store.loadFilterState() ?: FilterState()
         past = store.lastPoint(session.id)
+        // ...but only for a session that has a point to resume from. The row is a
+        // singleton, so for a new session it describes the PREVIOUS one: its hard-reject
+        // run would pre-spend the cold-start hold before this session's first fix, and its
+        // movement latch and velocity would outlive the seed, which resets neither
+        // (EC-50a). A session with nothing stored has nothing to resume.
+        state = if (past != null) restored else FilterState()
         // Seeded from the restored state, NOT zeroed (EC-92b). `ClockGuard.classify`
         // reads `0` as "nothing seen yet" and answers FORWARD unconditionally, so
         // starting at zero hides the one rewind that matters most: the state on disk
@@ -390,7 +396,9 @@ internal class FixIngestor(
         // hours in its own future, rejects on the negative delta, and — because only
         // an ACCEPT advances that anchor — never recovers. A field capture lost an
         // entire 25-minute session that way: 290 fixes, 290 `Burst` rejects, 0 points.
-        lastElapsedNanos = state.lastFixElapsedNanos
+        // From `restored`, never from `state`: a new session starts its filter fresh, but
+        // the reboot that rewound the clock is just as real for it.
+        lastElapsedNanos = restored.lastFixElapsedNanos
         odometerBaseMeters = 0.0
         outOfOrderRun = 0
         // Deliberately NOT restored from storage. The heading held here belongs to a leg

@@ -2571,7 +2571,7 @@ with no `log()` call from you:
 API_CALL        POST /verify -> HTTP 200 in 617ms, 352 bytes
 API_CALL        verdict ACTIVE valid=true ttl=21600s -> carry on
 SyncScheduler   Sync trigger registered
-LocationStream  Provider went quiet for 94s — restarting the request
+HealthLoop      Stream stall (MOVING): no stream fix for 94 s (limit 68 s, cadence 4 s), newest fix 94 s old, last callback 92 s ago; re-registering, attempt 1
 ```
 
 They arrive as `LogType.MESSAGE`, the same type as your own lines, with the SDK's tag naming
@@ -3426,6 +3426,7 @@ These exact strings appear on `TrackPoint.acceptReason`, `RawPoint.reason` and
 | Constant | String |
 |---|---|
 | `INIT` | `Init` |
+| `INIT_HELD` | `Init Held` |
 | `RESUME` | `Resume` |
 | `BURST` | `Burst` |
 | `NLP_FALLBACK` | `NLP Fallback` |
@@ -3732,6 +3733,7 @@ fire and the runtime waiver already applies.
 | Integrity findings never appear | The host app is debuggable, so the layer is waived | Expected. Check `IntegrityReport.waived`; exercise the layer in a release build |
 | `assembleRelease` fails on `FieldTrackSecurityDisabled` | A release source set disables the integrity layer | Move the override to `src/debug/` ([§20.6](#206-build-time-checks)) |
 | Live map jumps backwards | Drawing a stale frame | Drop any `LiveTrackUpdate` whose `sequence` is not newer than the last drawn |
+| A straight line at the very start of a session, from a spot the device never was | Fixed. A cold receiver's first fix, often a Wi-Fi or cell centroid, was stored as `Init` unchecked and became the track's first vertex | Update the SDK. A first fix worse than `accuracyRecoveryTrust` is now held as `Init Held`, for at most `maxHardRejectRun` fixes. Confirm on an old build: the session's first point has `accuracy` over 25 m with `hasSpeed` and `hasBearing` both false |
 | Long straight lines on the map, with nothing recorded in between | The process was frozen, killed or in Doze. Look in the device log for `ProcessExit` (`o-kill`, `PACKAGE_UPDATED`) and gaps between `DEVICE_LOCATION` re-inits | Exempt the app from battery optimisation and enable the OEM auto-launch toggle; wire remote wake ([§12.4](#124-remote-wake--fcm)); draw time gaps as breaks on your map, not as travel |
 | `unknown_geofence:fieldtrack-stationary`, then minutes with no points while driving | Fixed. The stationary wake fence could stay registered with Play Services after the SDK lost its record of it, and the exit was dropped | Update the SDK. The exit now wakes tracking whether or not the record exists ([§11](#11-geofences)) |
 | Server sends idle pushes but `last_seen` never moves | Nothing on the device handles them, the message has a `notification` block, or it is not high priority | Handle it with `Tracker.wake()` and send data-only, high-priority messages ([§12.4](#124-remote-wake--fcm)) |

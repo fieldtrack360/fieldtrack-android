@@ -45,6 +45,13 @@ public sealed interface Verdict {
  */
 public object Reasons {
     public const val INIT: String = "Init"
+
+    /**
+     * A session's first fix, held because its error circle was too wide to anchor a track
+     * on — typically the Wi-Fi or cell centroid a cold receiver delivers first (EC-50a).
+     * Bounded by `maxHardRejectRun`, after which the next fix is stored as [INIT] anyway.
+     */
+    public const val INIT_HELD: String = "Init Held"
     public const val RESUME: String = "Resume"
     public const val BURST: String = "Burst"
     public const val NLP_FALLBACK: String = "NLP Fallback"

@@ -8,6 +8,7 @@ import com.field360.tracker.data.location.FixMapper
 import com.field360.tracker.data.location.LocationRequests
 import com.field360.tracker.data.location.LocationSource
 import com.field360.traker.geo.filter.TrackerConstants
+import com.field360.traker.geo.port.Clock
 import com.field360.traker.geo.port.TrackLogger
 import com.field360.tracker.motion.CaptureStream
 import kotlinx.coroutines.CoroutineScope
@@ -74,12 +75,64 @@ internal interface CaptureSwitch {
     fun resumeCapture(): Boolean
 }
 
+/**
+ * What the registered stream has delivered, judged against what its own request asks for.
+ * Read by `StreamStallGuard` on the watchdog tick.
+ *
+ * The clock is the stream's own fixes: their capture stamps, never a one-shot's. A forced
+ * fix proves the receiver works, not that the request does, so counting it would hide the
+ * stall the forced fix was sent to cover.
+ *
+ * @property registered false when a session is open and capture is not suspended, but no
+ *   request is registered (the collector died). Always a stall to a caller that expects fixes.
+ * @property silenceMs time since the stream last proved itself: its newest fix's capture
+ *   stamp, or its registration if that is younger. A new request gets one full [limitMs]
+ *   before it is judged.
+ * @property limitMs the silence the request explains: one interval, plus the batch window,
+ *   plus the same slack `LocationStreamController.isDelivering` allows.
+ * @property newestFixNanos capture stamp (`elapsedRealtimeNanos`) of the newest stream fix
+ *   this session; `null` before the first one.
+ * @property callbackAgeMs time since the provider last called back with a batch at all.
+ *   Recent while [newestFixAgeMs] is old means the provider is delivering late, and the
+ *   mapper's 60 s age gate is dropping what arrives. Old means the provider has gone quiet.
+ */
+internal data class StreamProbe(
+    val registered: Boolean,
+    val silenceMs: Long,
+    val limitMs: Long,
+    val cadenceMs: Long,
+    val newestFixNanos: Long?,
+    val newestFixAgeMs: Long?,
+    val callbackAgeMs: Long?,
+) {
+    val stalled: Boolean get() = !registered || silenceMs > limitMs
+
+    fun describe(): String = buildString {
+        if (registered) {
+            append("no stream fix for ${silenceMs / MS_PER_S} s")
+        } else {
+            append("no request registered")
+        }
+        append(" (limit ${limitMs / MS_PER_S} s, cadence ${cadenceMs / MS_PER_S} s)")
+        append(", newest fix ")
+        append(newestFixAgeMs?.let { "${it / MS_PER_S} s old" } ?: "none")
+        append(", last callback ")
+        append(callbackAgeMs?.let { "${it / MS_PER_S} s ago" } ?: "never")
+    }
+
+    private companion object {
+        const val MS_PER_S = 1_000L
+    }
+}
+
 internal class LocationStreamController(
     private val locationSource: LocationSource,
     private val fixMapper: FixMapper,
     private val ingestor: FixIngestor,
     private val logger: TrackLogger,
     private val scope: CoroutineScope,
+    /** Same monotonic base as `Location.elapsedRealtimeNanos`, which [probe] compares it to. */
+    private val clock: Clock,
     /**
      * For `turnBurstMinSpeed` alone — the SDK's one definition of "this is a vehicle",
      * already used by `GyroTurnMonitor` to decide whether to open the gyroscope and by the
@@ -133,6 +186,22 @@ internal class LocationStreamController(
     @Volatile
     private var suspended: Boolean = false
 
+    /**
+     * Capture stamp of the newest fix the stream itself delivered. Read before the mapper,
+     * which drops anything older than 60 s: a provider that hands over only stale batches has
+     * stopped tracking, and this has to show that.
+     */
+    @Volatile
+    private var newestStreamFixNanos: Long? = null
+
+    /** When the provider last called back with any batch, stale or not. */
+    @Volatile
+    private var lastCallbackNanos: Long? = null
+
+    /** When the current request was asked for; `null` with none registered. */
+    @Volatile
+    private var registeredAtNanos: Long? = null
+
     val isRunning: Boolean get() = job?.isActive == true
 
     override val isSuspended: Boolean get() = suspended
@@ -170,6 +239,59 @@ internal class LocationStreamController(
         return age <= interval + LocationRequests.batchWindowFor(geolocation, interval) + LIVENESS_SLACK_MS
     }
 
+    /**
+     * The stream's own delivery against its own request, for `StreamStallGuard`.
+     *
+     * `null` where no request is owed: no session, or capture suspended by `CaptureGate`.
+     * A session with a dead collector is *not* `null`. It reads `registered = false`, because
+     * that is a stall too, and the same rebuild fixes it. The caller decides whether the motion
+     * state expects fixes at all, since a `MOTION_ONLY` stream is stopped on purpose while
+     * stationary.
+     */
+    fun probe(): StreamProbe? {
+        val active = config ?: return null
+        if (suspended) return null
+        val now = clock.elapsedRealtimeNanos()
+        val (geolocation, interval) = requestKey(active)
+        val newest = newestStreamFixNanos
+        val registeredAt = registeredAtNanos.takeIf { isRunning }
+        val newestAgeMs = newest?.let { (now - it) / NANOS_PER_MS }
+        val silenceMs = when {
+            registeredAt == null -> newestAgeMs ?: 0L
+            newest != null && newest > registeredAt -> newestAgeMs ?: 0L
+            else -> (now - registeredAt) / NANOS_PER_MS
+        }
+        return StreamProbe(
+            registered = registeredAt != null,
+            silenceMs = silenceMs,
+            limitMs = interval + LocationRequests.batchWindowFor(geolocation, interval) + LIVENESS_SLACK_MS,
+            cadenceMs = interval,
+            newestFixNanos = newest,
+            newestFixAgeMs = newestAgeMs,
+            callbackAgeMs = lastCallbackNanos?.let { (now - it) / NANOS_PER_MS },
+        )
+    }
+
+    /**
+     * Tears the request down and registers it again, on the same tier with the same flags,
+     * for a stream that has stopped delivering what it asked for. Goes through [restart], so
+     * the outgoing batch is flushed first like on any cadence change.
+     *
+     * Nothing else rebuilds a request that is still registered. Every other path into
+     * [restart] is a cadence *change*, and a silent stream produces no fixes to change the
+     * cadence. Field logs had one sit at the 4 s turn-burst tier for 13 minutes of driving
+     * with nothing delivered: the burst never expired, because expiry is judged on fixes.
+     *
+     * @return false when there is nothing to rebuild: no session, or capture suspended.
+     */
+    @Synchronized
+    fun reregister(): Boolean {
+        if (config == null || suspended) return false
+        sdkLog { logger.d(TAG, "Re-registering the stream request") }
+        restart()
+        return true
+    }
+
     fun start(config: TrackerConfig, vehicular: Boolean = false) {
         this.config = config
         this.vehicular = vehicular
@@ -177,6 +299,10 @@ internal class LocationStreamController(
         this.turnRequests.clear()
         this.turning = false
         this.parked = false
+        // A new session judges its own stream. `probe` must not read the last session's
+        // newest fix as this one's silence.
+        this.newestStreamFixNanos = null
+        this.lastCallbackNanos = null
         // A new session starts unblocked; `CaptureGate.arm` re-evaluates immediately after
         // and re-latches if the device is still in an outage.
         this.suspended = false
@@ -431,11 +557,14 @@ internal class LocationStreamController(
     fun stop() {
         job?.cancel()
         job = null
+        registeredAtNanos = null
     }
 
     fun release() {
         stop()
         config = null
+        newestStreamFixNanos = null
+        lastCallbackNanos = null
         vehicular = false
         vehicularParked = false
         turnRequests.clear()
@@ -452,6 +581,10 @@ internal class LocationStreamController(
         // The single choke point every cadence path funnels through — see [suspended].
         if (suspended) return
 
+        // Stamped here, not when the new collector starts. The flush below can take up to
+        // [FLUSH_TIMEOUT_MS], and in that window `probe` would otherwise judge the new
+        // request against the old registration's stamp.
+        registeredAtNanos = clock.elapsedRealtimeNanos()
         val outgoing = job
         job = scope.launch {
             // ── Drain the outgoing registration before tearing it down ───────
@@ -488,9 +621,13 @@ internal class LocationStreamController(
             // backstop fixes with a tier they never had (SMOOTH-NAV-PLAN Phase 1).
             val (geolocation, intervalMs) = requestKey(active)
             locationSource.stream(geolocation, vehicular, turning).collect { batch ->
+                lastCallbackNanos = clock.elapsedRealtimeNanos()
                 // Whole batch, ascending. Reading only the last member is the defect
                 // that silently discards 4-6 fixes per Doze window (SOURCE-AUDIT A4).
                 batch.forEach { location ->
+                    // Before the mapper, which may drop it. See [newestStreamFixNanos].
+                    val stamp = location.elapsedRealtimeNanos
+                    if (newestStreamFixNanos.let { it == null || stamp > it }) newestStreamFixNanos = stamp
                     fixMapper.map(location, active.geolocation.mockLocationPolicy)
                         ?.let { ingestor.offer(it, cadenceTierMs = intervalMs) }
                 }
@@ -515,5 +652,7 @@ internal class LocationStreamController(
          * within the minute anyway; erring short is the status quo.
          */
         const val LIVENESS_SLACK_MS = 60_000L
+
+        const val NANOS_PER_MS = 1_000_000L
     }
 }

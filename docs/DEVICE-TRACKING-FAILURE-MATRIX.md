@@ -184,7 +184,10 @@ Found in the 10–15 Sep 2026 review. Device-independent unless stated.
 3. **Last events before the gap**: `FGS_START_REFUSED` → §1 12+/14+ rows; `TRACKER_DEAD` with the
    service alive → §5 (environment / hardware); `CaptureSuspended` → §3 (permission / location
    switch); `SessionInterrupted` on next launch with nothing before it → force stop or OEM kill
-   with revival blocked.
+   with revival blocked; `Stream stall (MOVING)` `Tracker` lines → the provider stopped serving
+   a registered request mid-drive. In that line, `last callback` long ago means the provider
+   went quiet. A recent one with an old `newest fix` means late batches that the 60 s age gate
+   dropped. Try `maxUpdateDelayMs(0)` and the battery-optimisation exemption.
 4. **Play Services present?** → §4.
 5. **Integrity / license events** → §6.
 6. **Version** → §7.

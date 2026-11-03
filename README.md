@@ -1549,6 +1549,7 @@ These exact strings appear on `TrackPoint.acceptReason`, `RawPoint.reason` and
 | Constant | String |
 |---|---|
 | `INIT` | `Init` |
+| `INIT_HELD` | `Init Held` |
 | `RESUME` | `Resume` |
 | `BURST` | `Burst` |
 | `NLP_FALLBACK` | `NLP Fallback` |

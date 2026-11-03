@@ -415,7 +415,7 @@ internal class TrackerGraph private constructor(
         // The graph's constants, not the parameter default: the vehicular-speed threshold
         // has to be the same object the gyro monitor and the pipeline are judging against,
         // or a tuned build would move two of the three.
-        LocationStreamController(locationSource, fixMapper, ingestor, logger, scope, constants)
+        LocationStreamController(locationSource, fixMapper, ingestor, logger, scope, clock, constants)
     }
     val captureStream: CaptureStream by lazy { streamController }
 
@@ -462,7 +462,7 @@ internal class TrackerGraph private constructor(
     val healthLoop: HealthLoop by lazy {
         HealthLoop(
             context, sessions, clock, events, watchdog, motionController, providerStateMonitor,
-            syncScheduler, logger, integrityMonitor, stopTracking, powerAudit,
+            syncScheduler, logger, integrityMonitor, stopTracking, powerAudit, streamController,
         )
     }
 

@@ -224,6 +224,7 @@ Layered, because no single mechanism survives every OEM.
 | Foreground service | continuous | Hosts the stream; Doze-exempt while running | OEM kills the process |
 | Health loop (in-service) | `healthLoopMs`, 2 min | Backstop worker alive? heartbeat still armed? session still open? → self-stop if not | Process dead |
 | Watchdog (in-service) | `watchdogIntervalMs`, 60 s, actions throttled to 15 min | Service dead → `ServiceRestorer`; raw-fix clock stale → `Error(TRACKER_DEAD)` | Process dead |
+| Stream stall guard (in-service) | on the watchdog tick, while `MOVING` / `STOP_PENDING`; backs off 2, 4, 8, 15 min | Stream's own newest fix older than interval + batch window + 60 s, or collector dead → re-register the request + one-shot; `Stream stall` / `Stream recovered` diagnostic lines | Process dead; a provider that ignores a fresh request |
 | `AlarmManager` heartbeat | `serviceHeartbeatMin`, 15 min | Re-promotes the service with the process dead; **the only layer that is not a `JobScheduler` job** | Inexact alarm cannot start an FGS on API 31+ unless the host declares `SCHEDULE_EXACT_ALARM` |
 | `WorkManager` backstop | 15 min periodic, linear backoff, 30 s fix timeout | Captures even if the stream died | App standby bucket `RESTRICTED` |
 | `WorkManager` restore | on demand, ≤ 5 attempts, 30 s doubling backoff | Re-promotes after a refused `startForeground` | App standby bucket `RESTRICTED` |

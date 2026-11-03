@@ -106,8 +106,28 @@ public class AcceptancePipeline(
         var s = seen
         if (!s.isInitialised || past == null) {
             if (past == null) {
-                // Genuinely nothing to compare against. Accept unconditionally —
-                // and ONLY here (EC-50).
+                // Genuinely nothing to compare against, so the fix's own error circle is
+                // the only evidence left (EC-50a). This fix becomes the session's first
+                // vertex, the filter's seed and the departure origin at once, and nothing
+                // later removes it. On a cold start the first fix is routinely a Wi-Fi or
+                // cell centroid hundreds of metres off, and the polyline then drew one
+                // straight line from there to the real track — every later gate measured
+                // against an anchor that was never where the device was. So the anchor
+                // has to clear the same bar a post-blackout re-anchor does: both anchor
+                // with nothing to check against.
+                //
+                // Held, never refused. Counted in the same run as the other unconditional
+                // accuracy gates, and once that run reaches `maxHardRejectRun` the next fix
+                // is accepted whatever its accuracy, so hardware that never reaches the
+                // bar still gets its first point — a few fixes late, never not at all.
+                // That is EC-50's promise, and it stands.
+                val heldRun = priorHardRejectRun + 1
+                if (fix.accuracy >= c.accuracyRecoveryTrust &&
+                    c.maxHardRejectRun > 0 &&
+                    heldRun < c.maxHardRejectRun
+                ) {
+                    return reject(fix, s.copy(hardRejectRun = heldRun), Reasons.INIT_HELD, Eval.EMPTY)
+                }
                 s = KalmanFilter
                     .seed(s, fix.latitude, fix.longitude, fix.accuracy, fix.elapsedRealtimeNanos)
                     .withOrigin(fix.latitude, fix.longitude)

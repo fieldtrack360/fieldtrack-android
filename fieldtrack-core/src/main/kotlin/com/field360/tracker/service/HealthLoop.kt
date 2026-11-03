@@ -11,6 +11,7 @@ import com.field360.traker.geo.port.Clock
 import com.field360.traker.geo.model.MotionState
 import com.field360.traker.geo.port.TrackLogger
 import com.field360.tracker.domain.model.ErrorCode
+import com.field360.tracker.capture.LocationStreamController
 import com.field360.tracker.data.platform.PowerAudit
 import com.field360.tracker.domain.usecase.StopTrackingUseCase
 import com.field360.tracker.integrity.internal.IntegrityMonitor
@@ -18,6 +19,7 @@ import com.field360.tracker.motion.MotionController
 import com.field360.tracker.permission.BackgroundRestrictions
 import com.field360.tracker.permission.ProviderStateMonitor
 import com.field360.tracker.work.BackstopWorker
+import com.field360.tracker.work.StreamStallGuard
 import com.field360.tracker.work.SyncScheduler
 import com.field360.tracker.work.Watchdog
 import com.field360.tracker.work.WorkManagerAccess
@@ -61,9 +63,13 @@ HealthLoop(
     private val integrityMonitor: IntegrityMonitor,
     private val stopTracking: StopTrackingUseCase,
     private val powerAudit: PowerAudit,
+    private val streamController: LocationStreamController,
 ) {
 
     private var job: Job? = null
+
+    /** Rebuilds a stream that has gone silent while moving. See [checkStreamStall]. */
+    private val stallGuard = StreamStallGuard(clock)
 
     /** Monotonic timestamp of the last integrity evaluation; `0` = not evaluated in this loop. */
     private var lastIntegrityCheckNanos: Long = 0
@@ -116,6 +122,7 @@ HealthLoop(
         job = null
         lastIntegrityCheckNanos = 0
         lastRestrictions = null
+        stallGuard.reset()
         powerAudit.stop()
     }
 
@@ -129,13 +136,14 @@ HealthLoop(
     private suspend fun runWatchdog(config: TrackerConfig) {
         if (sessions.current() == null) return
 
+        val motionState = motionController.motionState
         val action = watchdog.tick(
             config = config.service,
             serviceRunning = TrackingService.running,
             hasOpenSession = true,
             // A moving user is judged on the tighter threshold; a parked one is expected
             // to be quiet, so the two cases cannot share a limit (EC-70).
-            moving = motionController.motionState == MotionState.MOVING,
+            moving = motionState == MotionState.MOVING,
             powerSave = providerState.state.value.powerSaveMode,
         )
         if (action == Watchdog.Action.RestoreService) {
@@ -143,6 +151,52 @@ HealthLoop(
             // `RestoreWorker.enqueueExpedited`, this was one half of a loop with
             // `TrackingService.promoteToForeground`.
             ServiceRestorer.request(context)
+            return
+        }
+        // A service the watchdog is still waiting to restore has no stream worth rebuilding.
+        if (TrackingService.running) checkStreamStall(motionState)
+    }
+
+    /**
+     * Rebuilds the location request, and forces one fix, when the stream has gone silent
+     * while the user is moving.
+     *
+     * Only in `MOVING` and `STOP_PENDING`. Those are the states where a silent stream
+     * draws a straight line, and where the device is not in deep Doze. A parked device on
+     * the parked tier is expected to be quiet. Rebuilding it on a timer would spend battery
+     * on the case that needs it least, and leaving `STATIONARY` already rebuilds the request
+     * through the tier change.
+     *
+     * Both remedies, because neither is known to be enough alone. The rebuild makes the
+     * provider re-evaluate a request it has stopped serving, and its flush hands over any
+     * batch the provider is still holding. The one-shot gets a position now, rather than at
+     * the rebuilt request's first fix. The one-shot goes through [CaptureBus], so it keeps
+     * `OneShotProvider`'s overlap guard and failure cap.
+     *
+     * Both outcomes go on the event stream as a `Diagnostic`, so a device log can tell a
+     * silent provider (last callback old) from late batches the mapper's age gate is
+     * dropping (last callback recent, newest fix old).
+     */
+    private fun checkStreamStall(motionState: MotionState) {
+        val watching = motionState == MotionState.MOVING || motionState == MotionState.STOP_PENDING
+        when (val decision = stallGuard.evaluate(watching, streamController.probe())) {
+            is StreamStallGuard.Decision.Recover -> {
+                val message = "Stream stall ($motionState): ${decision.probe.describe()}; " +
+                    "re-registering, attempt ${decision.attempt}"
+                sdkWarn { logger.w(TAG, message) }
+                events.tryEmit(TrackerEvent.Diagnostic(message))
+                streamController.reregister()
+                CaptureBus.request()
+            }
+
+            is StreamStallGuard.Decision.Recovered -> {
+                val message = "Stream recovered: fix after ${decision.silentMs / MS_PER_S} s silent, " +
+                    "${decision.attempts} re-registration(s)"
+                sdkLog { logger.d(TAG, message) }
+                events.tryEmit(TrackerEvent.Diagnostic(message))
+            }
+
+            StreamStallGuard.Decision.None -> Unit
         }
     }
 
@@ -270,5 +324,6 @@ HealthLoop(
     private companion object {
         const val TAG = "HealthLoop"
         const val NANOS_PER_MS = 1_000_000L
+        const val MS_PER_S = 1_000L
     }
 }
