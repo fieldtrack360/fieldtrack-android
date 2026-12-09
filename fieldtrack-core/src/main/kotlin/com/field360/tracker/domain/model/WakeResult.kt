@@ -9,12 +9,20 @@ package com.field360.tracker.domain.model
  * reaches the SDK log channel without the host doing anything.
  */
 public enum class WakeResult {
-    /** The service was already running. A fix and an upload were requested. */
+    /**
+     * The service was already running. A fix and an upload were requested.
+     *
+     * Capture was running too, unless it could not be resumed (a `start()` or `stop()` in
+     * flight, no persisted config, or no location permission). Each of those reasons is
+     * also reported on the event stream.
+     */
     ALIVE,
 
     /**
-     * A session was open with no service behind it, and the service was started — by
-     * this wake, or by the cold process start the wake caused.
+     * A session was open with nothing recording it, and capture was brought back. Either
+     * the service was started, by this wake or by the cold process start the wake caused,
+     * or the service was already up with no capture behind it and this wake restarted
+     * capture.
      */
     REVIVED,
 

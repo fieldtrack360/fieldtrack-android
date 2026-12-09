@@ -895,6 +895,9 @@ public class Tracker internal constructor(
          * server sends a high-priority data message for a device that has gone quiet.
          *
          * - Service alive → forces a fix and an upload ([WakeResult.ALIVE]).
+         * - Service alive but nothing recording (an OEM kill whose sticky restart brought
+         *   the service back without its capture) → restarts capture, then forces a fix
+         *   and an upload ([WakeResult.REVIVED]).
          * - Session open, service dead → starts the service ([WakeResult.REVIVED]); a
          *   high-priority FCM message is an API 31+ exemption for doing that from the
          *   background. Refused — at the start call or at the service's own

@@ -247,6 +247,11 @@ internal class CaptureLauncher(
  * there rather than in each of them means a new wake path gets it for free, and none of
  * them can be the one that forgets.
  *
+ * Two more callers retry it when that first chance was missed: the health loop's watchdog
+ * tick and `Tracker.wake`. Both act only when the service is up and a session is open with
+ * no pipeline behind it, a state the start command's resume can leave without noticing.
+ * [ResumeTrigger] says which caller asked.
+ *
  * **A no-op in the healthy case**, which is most calls: `onStartCommand` re-arms
  * supervision on every start command, and the session's own pipeline is normally already
  * running. [FixIngestor.isRunning] is the test, and it is the same field that separates
@@ -278,21 +283,50 @@ internal class ResumeCaptureUseCase(
     private val applyConfig: (TrackerConfig) -> Unit,
 ) {
 
-    /** @return true if this call actually restarted a dead pipeline. */
-    suspend operator fun invoke(): Boolean {
-        // Cheap and lock-free, for the ordinary start command on a healthy session.
-        if (ingestor.isRunning) return false
-        // `ifIdle`, never `withTransition`: this runs inside the service's supervision
-        // coroutine, and a transition in progress means the answer is already decided — a
-        // start is about to launch the pipeline itself, a stop is about to close the
-        // session. Waiting would only stall supervision behind a host call.
-        return lifecycle.ifIdle { resume() } ?: false
+    /**
+     * The last failure reported for a session, so a caller that retries — the health loop,
+     * every remote wake — does not repeat the same `Error` to the host on every attempt.
+     * Cleared by a successful resume. In memory on purpose: a new process says it once again.
+     */
+    @Volatile
+    private var lastFailure: Pair<String, ResumeOutcome>? = null
+
+    /**
+     * Whether this process has a capture pipeline behind the open session. Lock-free, and
+     * the same field the resume itself is judged on — see [FixIngestor.isRunning].
+     *
+     * `TrackingService.running` is **not** this. The service can be up with no pipeline:
+     * the sticky restart after an OEM kill brings the service back, and the pipeline only
+     * comes with it if this use case's resume actually ran. A device log from 2026-12-09
+     * (OPPO) had 76 minutes of exactly that, every remote wake answering `ALIVE`.
+     */
+    val isPipelineRunning: Boolean get() = ingestor.isRunning
+
+    /**
+     * @param trigger who asked. It changes how a skipped resume is reported (see
+     *   [reportSkipped]) and the wording of a successful one, never whether it runs.
+     * @return what this call found. [ResumeOutcome.RESUMED] only if it actually restarted a
+     *   dead pipeline.
+     */
+    suspend operator fun invoke(trigger: ResumeTrigger): ResumeOutcome {
+        val outcome = if (ingestor.isRunning) {
+            // Cheap and lock-free, for the ordinary start command on a healthy session.
+            ResumeOutcome.ALREADY_RUNNING
+        } else {
+            // `ifIdle`, never `withTransition`: this runs inside the service's supervision
+            // coroutine, and a transition in progress means the answer is already decided — a
+            // start is about to launch the pipeline itself, a stop is about to close the
+            // session. Waiting would only stall supervision behind a host call.
+            lifecycle.ifIdle { resume(trigger) } ?: ResumeOutcome.BUSY
+        }
+        reportSkipped(trigger, outcome)
+        return outcome
     }
 
-    private suspend fun resume(): Boolean {
+    private suspend fun resume(trigger: ResumeTrigger): ResumeOutcome {
         // Re-checked under the lock: a start that held it a moment ago has launched by now.
-        if (ingestor.isRunning) return false
-        val session = sessions.current() ?: return false
+        if (ingestor.isRunning) return ResumeOutcome.ALREADY_RUNNING
+        val session = sessions.current() ?: return ResumeOutcome.NO_SESSION
 
         // From disk, not from memory: in a process the OS built to deliver one broadcast,
         // `ready()` may not have run yet and `configStore.cached` is null. The persisted
@@ -300,12 +334,14 @@ internal class ResumeCaptureUseCase(
         // continue recording it.
         val config = configRepository.load()
         if (config == null) {
-            events.tryEmit(
-                TrackerEvent.Diagnostic(
-                    "session ${session.id} is open but no persisted config exists; capture not resumed",
-                ),
-            )
-            return false
+            if (firstFailure(session.id, ResumeOutcome.NO_CONFIG)) {
+                events.tryEmit(
+                    TrackerEvent.Diagnostic(
+                        "session ${session.id} is open but no persisted config exists; capture not resumed",
+                    ),
+                )
+            }
+            return ResumeOutcome.NO_CONFIG
         }
 
         applyConfig(config)
@@ -321,31 +357,115 @@ internal class ResumeCaptureUseCase(
             // The session stays open and the host is told. `CaptureGate` cannot report
             // this one — it is armed by the launch below, which is exactly what is being
             // skipped.
-            events.tryEmit(
-                TrackerEvent.Error(
-                    ErrorCode.PERMISSION_DENIED,
-                    "Session ${session.id} is open but location permission is not granted; " +
-                        "capture cannot resume until it is",
-                ),
-            )
-            return false
+            if (firstFailure(session.id, ResumeOutcome.NO_PERMISSION)) {
+                events.tryEmit(
+                    TrackerEvent.Error(
+                        ErrorCode.PERMISSION_DENIED,
+                        "Session ${session.id} is open but location permission is not granted; " +
+                            "capture cannot resume until it is",
+                    ),
+                )
+            }
+            return ResumeOutcome.NO_PERMISSION
         }
 
         launcher.launch(session, config)
+        lastFailure = null
 
-        sdkWarn { logger.w(TAG, "Capture resumed for session ${session.id} after process death") }
-        events.tryEmit(
-            TrackerEvent.Diagnostic(
-                "capture resumed for session ${session.id} after the process was killed",
-            ),
-        )
+        val message = when (trigger) {
+            // Verbatim from before the trigger existed: dashboards and docs/APP-LOG-API.md
+            // match on it.
+            ResumeTrigger.SERVICE_START ->
+                "capture resumed for session ${session.id} after the process was killed"
+            ResumeTrigger.HEALTH_CHECK, ResumeTrigger.REMOTE_WAKE ->
+                "capture resumed for session ${session.id} by the ${trigger.label}: the " +
+                    "service was running with no capture behind it"
+        }
+        sdkWarn { logger.w(TAG, message) }
+        events.tryEmit(TrackerEvent.Diagnostic(message))
         // The host's `TrackerState` is rebuilt from scratch in a revived process, so
         // without this `isTracking` reads false while the SDK is actively recording.
         events.tryEmit(TrackerEvent.EnabledChange(enabled = true))
+        return ResumeOutcome.RESUMED
+    }
+
+    /** True the first time [outcome] is seen for [sessionId] since the last success. */
+    private fun firstFailure(sessionId: String, outcome: ResumeOutcome): Boolean {
+        val key = sessionId to outcome
+        if (lastFailure == key) return false
+        lastFailure = key
         return true
+    }
+
+    /**
+     * Says why a resume did nothing, for the three exits that used to return without a word.
+     *
+     * Those silent exits are how a 2026-12-09 OPPO log came to show a service restarted after
+     * an OEM kill, no `capture resumed` line, and 76 minutes of nothing recorded: the log
+     * could not say which of them had been taken. The other outcomes report themselves where
+     * they happen, with the session they concern.
+     *
+     * Graded by how often the outcome is the healthy answer, so the log keeps its signal:
+     * - [ResumeOutcome.ALREADY_RUNNING] is what almost every start command finds. Debug only.
+     * - On [ResumeTrigger.SERVICE_START], [ResumeOutcome.BUSY] is the first start command of
+     *   every session, landing while `start()` holds the lock; [ResumeOutcome.NO_SESSION] is a
+     *   service the health loop is about to stop. A warning, relayed to the log channel when a
+     *   host ships logs, but not an event.
+     * - From the health loop or a remote wake, either one means the caller saw a session with
+     *   no pipeline and still could not resume it. That is a `Diagnostic`.
+     */
+    private fun reportSkipped(trigger: ResumeTrigger, outcome: ResumeOutcome) {
+        val why = when (outcome) {
+            ResumeOutcome.ALREADY_RUNNING -> "capture is already running"
+            ResumeOutcome.BUSY -> "a start(), stop() or another resume holds the capture lifecycle"
+            ResumeOutcome.NO_SESSION -> "no session is open"
+            ResumeOutcome.RESUMED, ResumeOutcome.NO_CONFIG, ResumeOutcome.NO_PERMISSION -> return
+        }
+        val message = "capture resume (${trigger.label}) skipped: $why"
+        when {
+            outcome == ResumeOutcome.ALREADY_RUNNING -> sdkLog { logger.d(TAG, message) }
+            trigger == ResumeTrigger.SERVICE_START -> sdkWarn { logger.w(TAG, message) }
+            else -> {
+                sdkWarn { logger.w(TAG, message) }
+                events.tryEmit(TrackerEvent.Diagnostic(message))
+            }
+        }
     }
 
     private companion object {
         const val TAG = "ResumeCapture"
     }
+}
+
+/** Who asked [ResumeCaptureUseCase] to look. */
+internal enum class ResumeTrigger(val label: String) {
+    /** `TrackingService.startSupervision`: every start command, healthy or not. */
+    SERVICE_START("service start"),
+
+    /** `HealthLoop` found the service up and a session open with no pipeline behind it. */
+    HEALTH_CHECK("health check"),
+
+    /** `Tracker.wake` found the same thing. */
+    REMOTE_WAKE("remote wake"),
+}
+
+/** What [ResumeCaptureUseCase] found and did. */
+internal enum class ResumeOutcome {
+    /** A dead pipeline was relaunched. */
+    RESUMED,
+
+    /** A pipeline was already live. The healthy case. */
+    ALREADY_RUNNING,
+
+    /** A `start()`, a `stop()` or another resume held the capture lifecycle lock. */
+    BUSY,
+
+    /** No session is open, so there is nothing to resume. */
+    NO_SESSION,
+
+    /** A session is open but its config was never persisted. */
+    NO_CONFIG,
+
+    /** A session is open but location permission is not granted. */
+    NO_PERMISSION,
 }

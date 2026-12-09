@@ -13,12 +13,16 @@ import com.field360.traker.geo.port.TrackLogger
 import com.field360.tracker.domain.model.ErrorCode
 import com.field360.tracker.capture.LocationStreamController
 import com.field360.tracker.data.platform.PowerAudit
+import com.field360.tracker.domain.usecase.ResumeCaptureUseCase
+import com.field360.tracker.domain.usecase.ResumeOutcome
+import com.field360.tracker.domain.usecase.ResumeTrigger
 import com.field360.tracker.domain.usecase.StopTrackingUseCase
 import com.field360.tracker.integrity.internal.IntegrityMonitor
 import com.field360.tracker.motion.MotionController
 import com.field360.tracker.permission.BackgroundRestrictions
 import com.field360.tracker.permission.ProviderStateMonitor
 import com.field360.tracker.work.BackstopWorker
+import com.field360.tracker.work.PipelineResumeGuard
 import com.field360.tracker.work.StreamStallGuard
 import com.field360.tracker.work.SyncScheduler
 import com.field360.tracker.work.Watchdog
@@ -64,12 +68,16 @@ HealthLoop(
     private val stopTracking: StopTrackingUseCase,
     private val powerAudit: PowerAudit,
     private val streamController: LocationStreamController,
+    private val resumeCapture: ResumeCaptureUseCase,
 ) {
 
     private var job: Job? = null
 
     /** Rebuilds a stream that has gone silent while moving. See [checkStreamStall]. */
     private val stallGuard = StreamStallGuard(clock)
+
+    /** Paces the resume retries for a service with no pipeline. See [ensurePipeline]. */
+    private val resumeGuard = PipelineResumeGuard(clock)
 
     /** Monotonic timestamp of the last integrity evaluation; `0` = not evaluated in this loop. */
     private var lastIntegrityCheckNanos: Long = 0
@@ -123,6 +131,7 @@ HealthLoop(
         lastIntegrityCheckNanos = 0
         lastRestrictions = null
         stallGuard.reset()
+        resumeGuard.reset()
         powerAudit.stop()
     }
 
@@ -154,7 +163,36 @@ HealthLoop(
             return
         }
         // A service the watchdog is still waiting to restore has no stream worth rebuilding.
-        if (TrackingService.running) checkStreamStall(motionState)
+        if (!TrackingService.running) return
+        // Nor does a service with no pipeline behind it: there is no request to judge.
+        if (!ensurePipeline()) return
+        checkStreamStall(motionState)
+    }
+
+    /**
+     * Resumes capture when the service is up and a session is open but nothing is recording.
+     *
+     * The service's start command runs the resume once. If that one call did nothing, nothing
+     * ran it again. The watchdog saw a live service and a fresh-enough heartbeat, the stall
+     * check saw no request to judge, and every remote wake answered `ALIVE`. A 2026-12-09 OPPO
+     * log shows the result: the sticky restart after an OEM kill brought the service back with
+     * no `capture resumed` line, and the stream stayed off for 76 minutes until the host
+     * started a new session. Retried with [PipelineResumeGuard]'s backoff. Every attempt is a
+     * `Diagnostic`, so the next such log says which exit the resume took.
+     *
+     * @return whether a pipeline is running after this tick.
+     */
+    private suspend fun ensurePipeline(): Boolean {
+        val decision = resumeGuard.evaluate(resumeCapture.isPipelineRunning)
+        if (decision !is PipelineResumeGuard.Decision.Attempt) return resumeCapture.isPipelineRunning
+
+        val outcome = resumeCapture(ResumeTrigger.HEALTH_CHECK)
+        val message = "Capture pipeline missing for the open session while the service is up " +
+            "(seen for ${decision.missingForMs / MS_PER_S} s); resume attempt ${decision.attempt}: $outcome"
+        sdkWarn { logger.w(TAG, message) }
+        events.tryEmit(TrackerEvent.Diagnostic(message))
+        if (outcome == ResumeOutcome.RESUMED) resumeGuard.reset()
+        return resumeCapture.isPipelineRunning
     }
 
     /**

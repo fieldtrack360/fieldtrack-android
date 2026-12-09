@@ -22,6 +22,7 @@ import com.field360.tracker.di.TrackerGraph
 import com.field360.tracker.domain.model.ErrorCode
 import com.field360.tracker.domain.model.TrackerEvent
 import com.field360.tracker.domain.repository.ConfigRepository
+import com.field360.tracker.domain.usecase.ResumeTrigger
 import com.field360.traker.geo.port.TrackLogger
 import com.field360.tracker.motion.MotionController
 import com.field360.tracker.work.UploadQueueStats
@@ -247,7 +248,7 @@ public class TrackingService : LifecycleService() {
             // and the health loop both reporting healthy because the service was up and
             // the session was open. A no-op whenever the pipeline is already running,
             // which is every ordinary start command.
-            graph.resumeCapture()
+            graph.resumeCapture(ResumeTrigger.SERVICE_START)
 
             // Per start command, so a reconfigure between sessions takes effect without a
             // process restart. The policy decides how much CPU time this actually buys —

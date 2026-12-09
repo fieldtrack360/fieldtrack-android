@@ -372,6 +372,31 @@ and validate the result. It covers every exported version, and a companion case 
 
 ### Fixed
 
+- **Nothing recorded after an OEM kill when the service came back without its capture.** The
+  capture resume ran once, from the service's start command, and returned without a word on
+  three of its exits (already running, lifecycle lock held, no open session). If that one call
+  did nothing, nothing tried again. The service was up, so the watchdog had nothing to restore,
+  and every remote wake answered `ALIVE` and forced a one-shot into a pipeline that was not
+  there. An OPPO export from 2026-12-09 showed it. The sticky restart at 08:43:22 had no
+  `capture resumed` line, the power reports read `cadence off`, and the stream stayed off for
+  76 minutes through seven `ALIVE` wakes until the host started a new session. Three changes:
+  - The health loop's 60 s watchdog tick now checks for a capture pipeline whenever a session
+    is open and the service is up. If there is none it resumes capture, with retries backed off
+    1, 2, 4, 8 and then every 15 minutes. Each attempt writes a `Tracker` line, for example
+    `Capture pipeline missing for the open session while the service is up (seen for 0 s);
+    resume attempt 1: RESUMED`.
+  - `Tracker.wake` resumes capture when the service is up with no pipeline, before it decides
+    on the forced fix, and returns `REVIVED`. `ALIVE` now means capture was running, or could
+    not be resumed for a reason already on the event stream.
+  - The resume says why when it skips. A skip from the health loop or a wake is a
+    `Diagnostic`: `capture resume (health check) skipped: a start(), stop() or another resume
+    holds the capture lifecycle`. On the service's start command, where a held lock is
+    every session's first start, it is a relayed warning only. A resume started by the health
+    loop or a wake is logged as `capture resumed for session … by the health check: the
+    service was running with no capture behind it` (or `by the remote wake`). The start
+    command keeps the old `… after the process was killed` line. A failure that cannot clear
+    on retry (`PERMISSION_DENIED`, no persisted config) is reported once per session, not on
+    every attempt.
 - **A straight line mid-drive when the location stream went silent and nothing rebuilt it.**
   Every path that re-registers the location request is a cadence change, and a stream that
   delivers nothing produces no fixes to change the cadence. A turn burst whose expiry is judged

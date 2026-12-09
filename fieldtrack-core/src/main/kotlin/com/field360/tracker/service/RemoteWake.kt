@@ -7,11 +7,15 @@ import android.os.SystemClock
 import com.field360.tracker.di.TrackerGraph
 import com.field360.tracker.domain.model.TrackerEvent
 import com.field360.tracker.domain.model.WakeResult
+import com.field360.tracker.domain.usecase.ResumeOutcome
+import com.field360.tracker.domain.usecase.ResumeTrigger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
@@ -74,23 +78,7 @@ internal object RemoteWake {
             // stale `true`, the capture below reaches no collector, and `BackstopWorker` is
             // what recovers. Accepted rather than probed — there is no cheap probe that is
             // any less stale.
-            TrackingService.running -> {
-                // A stream that is visibly delivering already gives the server what a forced
-                // fix would — the same pipeline judges both, and on a parked device rejects
-                // both. The servers this was built for push every few minutes for as long as
-                // the device is idle, so each skipped one-shot is a GNSS session saved for
-                // every push, all shift. The sync drain below still runs either way.
-                val delivering = graph.streamController.isDelivering(graph.watchdog.rawFixAgeMs())
-                if (!delivering) CaptureBus.request()
-                graph.powerAudit.onRemoteWake(oneShotSkipped = delivering)
-                // A wake delivered to a dead package starts the process first, and process
-                // start resumes the open session before `onMessageReceived` runs — so the
-                // service is up by the time we look. Reporting that as ALIVE files every
-                // OEM-kill recovery as "was fine all along", which is the opposite of what the
-                // server needs to know. A process this young had no service when the wake
-                // was sent.
-                if (processIsFresh()) WakeResult.REVIVED else WakeResult.ALIVE
-            }
+            TrackingService.running -> runningService(graph)
 
             else -> {
                 graph.powerAudit.onRemoteWake(oneShotSkipped = false)
@@ -100,6 +88,58 @@ internal object RemoteWake {
         // Whatever happened above, a queued backlog is what the server is missing.
         graph.syncScheduler.onRemoteWake()
         return result
+    }
+
+    /**
+     * The service is up. Makes sure capture is too, then forces a fix unless the stream is
+     * already delivering.
+     *
+     * A running service is not a running capture. The sticky restart after an OEM kill brings
+     * the service back, and the pipeline comes with it only if the start command's resume
+     * actually ran. When it did not, this branch used to answer `ALIVE` and request a one-shot
+     * into a pipeline that was not there, every push, for as long as the gap lasted. A
+     * 2026-12-09 OPPO log had seven such `ALIVE`s over 76 minutes with the stream off. The
+     * resume now runs here first, and a wake that restarted capture reports `REVIVED`.
+     */
+    private suspend fun runningService(graph: TrackerGraph): WakeResult {
+        val resume = if (graph.resumeCapture.isPipelineRunning) {
+            null
+        } else {
+            // NonCancellable: the wake runs under a timeout, and a launch cancelled halfway
+            // would leave part of a pipeline registered. Past the timeout the wake reports
+            // `TIMED_OUT`, but the resume it started still finishes.
+            withContext(NonCancellable) { graph.resumeCapture(ResumeTrigger.REMOTE_WAKE) }
+        }
+        if (resume == ResumeOutcome.NO_SESSION) {
+            // The session closed between the service's start and this wake. No fix is owed.
+            graph.powerAudit.onRemoteWake(oneShotSkipped = true)
+            return WakeResult.NO_SESSION
+        }
+
+        // After the resume, so the forced fix lands in a live pipeline. A pipeline this wake
+        // just launched has delivered nothing yet, so the fix is always forced then.
+        //
+        // A stream that is visibly delivering already gives the server what a forced fix
+        // would — the same pipeline judges both, and on a parked device rejects both. The
+        // servers this was built for push every few minutes for as long as the device is
+        // idle, so each skipped one-shot is a GNSS session saved for every push, all shift.
+        // The sync drain in [run] still runs either way.
+        val delivering = graph.streamController.isDelivering(graph.watchdog.rawFixAgeMs())
+        if (!delivering) CaptureBus.request()
+        graph.powerAudit.onRemoteWake(oneShotSkipped = delivering)
+
+        return when {
+            resume == ResumeOutcome.RESUMED -> WakeResult.REVIVED
+            // A wake delivered to a dead package starts the process first, and process start
+            // resumes the open session before `onMessageReceived` runs — so the service is up
+            // by the time we look. Reporting that as ALIVE files every OEM-kill recovery as
+            // "was fine all along", which is the opposite of what the server needs to know. A
+            // process this young had no service when the wake was sent.
+            processIsFresh() -> WakeResult.REVIVED
+            // Includes a resume that could not run (`BUSY`, `NO_CONFIG`, `NO_PERMISSION`).
+            // Each of those has already said why on the event stream.
+            else -> WakeResult.ALIVE
+        }
     }
 
     /**

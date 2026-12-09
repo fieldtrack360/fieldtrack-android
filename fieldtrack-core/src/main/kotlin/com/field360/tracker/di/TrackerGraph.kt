@@ -463,6 +463,7 @@ internal class TrackerGraph private constructor(
         HealthLoop(
             context, sessions, clock, events, watchdog, motionController, providerStateMonitor,
             syncScheduler, logger, integrityMonitor, stopTracking, powerAudit, streamController,
+            resumeCapture,
         )
     }
 
