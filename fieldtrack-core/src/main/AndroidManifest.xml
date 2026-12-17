@@ -39,6 +39,12 @@
         <package android:name="com.samsung.android.sm_cn" />
         <package android:name="com.huawei.systemmanager" />
         <package android:name="com.asus.mobilemanager" />
+        <!-- The battery-saver warning's button (ServiceConfig.showBatterySaverWarning):
+             without this, API 30+ hides the Settings activity from resolveActivity and the
+             button falls back to the Settings root on every device. -->
+        <intent>
+            <action android:name="android.settings.BATTERY_SAVER_SETTINGS" />
+        </intent>
     </queries>
 
     <application>

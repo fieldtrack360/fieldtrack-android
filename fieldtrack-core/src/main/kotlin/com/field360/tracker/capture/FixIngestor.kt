@@ -252,17 +252,17 @@ internal class FixIngestor(
     var onTurnBurst: ((Boolean) -> Unit)? = null
 
     /**
-     * Every raw fix's observed speed, m/s — `TurnDetector`'s reconciliation of Doppler
-     * against displacement, before the pipeline has judged anything.
+     * Every raw fix with its observed speed, m/s — `TurnDetector`'s reconciliation of
+     * Doppler against displacement, before the pipeline has judged anything.
      *
-     * Fires on **every** fix, unlike [onTurnBurst], because its consumer
-     * ([com.field360.tracker.motion.GyroTurnMonitor]) is deciding whether a gyroscope
-     * should be registered at all, and a device that stops producing qualifying speeds is
-     * exactly the case it must notice. Raw rather than accepted for the same reason turn
+     * Fires on **every** fix, unlike [onTurnBurst], because its consumers are deciding
+     * whether something should still be running — [com.field360.tracker.motion.GyroTurnMonitor]
+     * its gyroscope, [LocationStreamController] its vehicular tier — and a device that stops
+     * producing qualifying fixes is exactly the case they must notice. Raw rather than accepted for the same reason turn
      * detection is: a junction can produce a run of rejects, and closing the sensor there
      * would close it in the one place it earns its power budget.
      */
-    var onObservedSpeed: ((Float) -> Unit)? = null
+    var onObservedFix: ((fix: TrackFix, speedMps: Float) -> Unit)? = null
 
     /**
      * True while a consumer is live, i.e. points are actively being written.
@@ -657,7 +657,7 @@ internal class FixIngestor(
         // Unconditional, and ahead of the change guard below: the gyroscope's registration
         // window is refreshed by speed, not by a turn, and a drive down a straight road
         // produces no turn events at all.
-        onObservedSpeed?.invoke(result.speedMps)
+        onObservedFix?.invoke(fix, result.speedMps)
 
         if (result.isBursting == bursting) return
 

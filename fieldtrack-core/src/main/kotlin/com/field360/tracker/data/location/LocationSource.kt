@@ -144,6 +144,14 @@ internal object LocationRequests {
      * reporting vehicular speed is answered at the vehicular interval without first
      * leaving this tier.
      *
+     * The floor is raised with the interval. An interval only says what this request *asks*
+     * for; [LocationRequest.Builder.setMinUpdateIntervalMillis] is what says how often fixes
+     * computed for somebody else's request may be handed to it as well. Left at the host's
+     * [GeolocationConfig.fastestIntervalMs], any other app holding a faster request fed this
+     * one every 30 s, and each of those fixes took the full `wakeLockMs`: a 2026-12-16 OPPO
+     * log had a phone parked on the 300 s tier at 33 fixes a window and the CPU held 68 % of
+     * the time.
+     *
      * Takes the whole [TrackerConfig] for one field outside geolocation: the watchdog judges
      * a parked device on `service.deadTrackerStationaryMin`, and a tier slower than half of
      * that would have it reported dead between two of its own fixes.
@@ -156,6 +164,7 @@ internal object LocationRequests {
         if (interval <= geo.intervalMs) return null
         return geo.copy(
             intervalMs = interval,
+            fastestIntervalMs = interval,
             desiredAccuracy = geo.stationaryAccuracy ?: geo.desiredAccuracy,
             maxUpdateDelayMs = 0,
         )

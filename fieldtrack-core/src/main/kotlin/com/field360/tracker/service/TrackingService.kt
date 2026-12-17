@@ -20,6 +20,7 @@ import com.field360.tracker.capture.OneShotProvider
 import com.field360.tracker.data.platform.WakeLockController
 import com.field360.tracker.di.TrackerGraph
 import com.field360.tracker.domain.model.ErrorCode
+import com.field360.tracker.domain.model.LocationPowerSaveMode
 import com.field360.tracker.domain.model.TrackerEvent
 import com.field360.tracker.domain.repository.ConfigRepository
 import com.field360.tracker.domain.usecase.ResumeTrigger
@@ -33,6 +34,8 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -84,9 +87,10 @@ public class TrackingService : LifecycleService() {
      * side could compare against a value the main thread wrote and it never saw, and
      * re-post a notification that is already on screen.
      *
-     * A lock would buy nothing beyond the visibility. The only interleaving these two
-     * writers have is "both decide to post"; the loser's cost is one redundant `notify`
-     * of the same content, which the user cannot see.
+     * The re-posts are serialized through [repost] since the battery-saver warning became a
+     * third input; see [batterySaverMode]. The `startForeground` post in
+     * [postForegroundNotification] stays outside that lock, on the main thread, and reads
+     * the same fields.
      */
     @Volatile
     private var postedNotification: ServiceConfig? = null
@@ -107,6 +111,21 @@ public class TrackingService : LifecycleService() {
      */
     @Volatile
     private var postedStatusLine: String? = null
+
+    /**
+     * The battery-saver mode the notification is warning about, or null when it is not.
+     * See [ServiceConfig.showBatterySaverWarning].
+     *
+     * A third input to the same notification, on its own collector. That is what [postLock]
+     * is for: with three writers on two threads, a post built before another writer's change
+     * could land after that writer's own post and put the old text back until the next
+     * change. Each writer sets its field and then posts, and the posts are serialized, so
+     * the last post is always built from the newest values.
+     */
+    @Volatile
+    private var batterySaverMode: LocationPowerSaveMode? = null
+
+    private val postLock = Any()
 
     /**
      * The `PARTIAL_WAKE_LOCK` and the policy governing it, owned by the graph rather than
@@ -261,7 +280,25 @@ public class TrackingService : LifecycleService() {
             // in-memory config was empty and the platform defaults went up. The host's
             // title, text and icon are on disk, and this is the first point at which
             // reading them is allowed to suspend.
+            //
+            // A warning left by a previous start command goes before the re-post when the
+            // host has since turned the feature off, so that re-post is already clean.
+            if (!config.service.showBatterySaverWarning) batterySaverMode = null
             refreshNotification(config.service)
+
+            // After `resumeCapture`, which starts the monitor; before that its state is a
+            // placeholder that reads as "battery saver off". A StateFlow conflates, so a
+            // toggle back and forth faster than this collector runs is skipped, not queued.
+            if (config.service.showBatterySaverWarning) {
+                launch {
+                    graph.providerStateMonitor.state
+                        .map { state ->
+                            state.locationPowerSaveMode.takeIf { it.limitsScreenOffTracking }
+                        }
+                        .distinctUntilChanged()
+                        .collect { mode -> showBatterySaverWarning(config.service, mode) }
+                }
+            }
 
             // In-process force-capture. Never startForegroundService() from a receiver:
             // a `running` flag goes stale between an OS kill and onDestroy, and the call
@@ -308,9 +345,44 @@ public class TrackingService : LifecycleService() {
     private fun refreshNotification(config: ServiceConfig) {
         if (config == postedNotification) return
         postedNotification = config
-        runCatching {
-            getSystemService(NotificationManager::class.java)
-                .notify(NOTIFICATION_ID, buildNotification(config, postedStatusLine))
+        repost(config)
+    }
+
+    /**
+     * Puts the battery-saver warning on the notification, or takes it off.
+     *
+     * @param mode a mode that limits screen-off tracking, or null when none does.
+     */
+    private fun showBatterySaverWarning(config: ServiceConfig, mode: LocationPowerSaveMode?) {
+        if (mode == batterySaverMode) return
+        batterySaverMode = mode
+        repost(config)
+
+        // Both edges, so a field log shows how long the user left it on.
+        val line = if (mode != null) {
+            "battery saver limits location with the screen off ($mode); " +
+                "tracking notification shows the battery-saver warning"
+        } else {
+            "battery saver no longer limits location; battery-saver warning removed"
+        }
+        sdkWarn { logger.w(TAG, line) }
+        events.tryEmit(TrackerEvent.Diagnostic(line))
+    }
+
+    /**
+     * Posts the notification from the newest config, status line and warning. Every
+     * re-post goes through here; see [batterySaverMode] for why it is serialized.
+     *
+     * @param fallback the config to use when nothing has been posted yet.
+     */
+    private fun repost(fallback: ServiceConfig) {
+        synchronized(postLock) {
+            runCatching {
+                getSystemService(NotificationManager::class.java).notify(
+                    NOTIFICATION_ID,
+                    buildNotification(postedNotification ?: fallback, postedStatusLine),
+                )
+            }
         }
     }
 
@@ -334,10 +406,7 @@ public class TrackingService : LifecycleService() {
             // of a session that never had sync configured.
             if (postedStatusLine != null) {
                 postedStatusLine = null
-                runCatching {
-                    getSystemService(NotificationManager::class.java)
-                        .notify(NOTIFICATION_ID, buildNotification(postedNotification ?: config))
-                }
+                repost(config)
             }
             return
         }
@@ -353,12 +422,7 @@ public class TrackingService : LifecycleService() {
 
         if (line == postedStatusLine) return
         postedStatusLine = line
-
-        val current = postedNotification ?: config
-        runCatching {
-            getSystemService(NotificationManager::class.java)
-                .notify(NOTIFICATION_ID, buildNotification(current, line))
-        }
+        repost(config)
     }
 
     private fun teardown() {
@@ -373,6 +437,7 @@ public class TrackingService : LifecycleService() {
         // notification is what the user is left looking at after tapping Stop.
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         postedNotification = null
+        batterySaverMode = null
     }
 
     /**
@@ -515,26 +580,43 @@ public class TrackingService : LifecycleService() {
         )
         manager.createNotificationChannel(channel)
 
-        return NotificationCompat.Builder(this, config.notificationChannelId)
+        // Text priority (battery-saver warning, then status line, then the host's text) is
+        // decided in `ongoingNotificationContent`, where it can be tested without a device.
+        val content = ongoingNotificationContent(config, statusLine, batterySaverMode)
+
+        val builder = NotificationCompat.Builder(this, config.notificationChannelId)
             // **The title is the host's, always.** The sync status is a diagnostic layered
             // onto the ongoing notification, not a notification of its own, and letting it
             // take the title took away the one line that says which app is holding the
             // foreground service. A user who sees "FieldTrack · upload" where their app's
-            // name belongs has lost the notification's identity to a debug readout.
+            // name belongs has lost the notification's identity to a debug readout. The
+            // battery-saver warning leaves it alone for the same reason.
             .setContentTitle(config.notificationTitle)
             // The sync headline goes in the **subtitle**, beside the title rather than over
             // it, and only while a status line is actually on screen. Null — the default,
             // and the case when the host set no wording — leaves the notification with no
             // subtitle at all, exactly as it looks with the diagnostic off.
-            .setSubText(statusLine?.let { config.syncNotificationSubText })
+            .setSubText(content.subText)
             // The status line REPLACES the host's text rather than appending to it. The
             // collapsed notification shows one line, and a concatenation would push the
             // number — the only part being read during the test — off the end of it.
-            .setContentText(statusLine ?: config.notificationText)
+            .setContentText(content.text)
             .setSmallIcon(resolveSmallIcon(config.notificationSmallIconResName))
             .setOngoing(true)
             .setSilent(true)
-            .build()
+
+        if (content.warning) {
+            // The body as well as the button: an IMPORTANCE_LOW notification usually sits
+            // collapsed in the silent section, where action buttons are hidden, so the body
+            // is the tap most users can reach. The big text is for the expanded view, where
+            // the one-line text would be cut off.
+            val settings = BatterySaverWarning.settingsIntent(this)
+            builder
+                .setStyle(NotificationCompat.BigTextStyle().bigText(content.text))
+                .setContentIntent(settings)
+                .addAction(0, config.batterySaverActionLabel, settings)
+        }
+        return builder.build()
     }
 
     /**

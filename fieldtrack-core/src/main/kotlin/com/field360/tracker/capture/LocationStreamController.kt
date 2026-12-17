@@ -8,6 +8,8 @@ import com.field360.tracker.data.location.FixMapper
 import com.field360.tracker.data.location.LocationRequests
 import com.field360.tracker.data.location.LocationSource
 import com.field360.traker.geo.filter.TrackerConstants
+import com.field360.traker.geo.math.Haversine
+import com.field360.traker.geo.model.TrackFix
 import com.field360.traker.geo.port.Clock
 import com.field360.traker.geo.port.TrackLogger
 import com.field360.tracker.motion.CaptureStream
@@ -160,6 +162,13 @@ internal class LocationStreamController(
     @Volatile
     private var vehicularParked: Boolean = false
 
+    /**
+     * Where the device has been since the vehicular tier last had a reason to be in force —
+     * see [lapseVehicularTier]. `null` until the first raw fix on the tier.
+     */
+    @Volatile
+    private var vehicularDwell: Dwell? = null
+
     @Volatile
     private var turning: Boolean = false
 
@@ -296,6 +305,7 @@ internal class LocationStreamController(
         this.config = config
         this.vehicular = vehicular
         this.vehicularParked = false
+        this.vehicularDwell = null
         this.turnRequests.clear()
         this.turning = false
         this.parked = false
@@ -396,6 +406,8 @@ internal class LocationStreamController(
 
         val before = requestKey(active)
         this.vehicular = vehicular
+        // Raised or restored, the tier gets a full dwell window of its own.
+        this.vehicularDwell = null
         // Same guard as setTurning: an identical request is never restarted (navigation
         // outranks the tiers, and a turn burst already outranks vehicular).
         if (requestKey(active) == before) return
@@ -509,7 +521,8 @@ internal class LocationStreamController(
     }
 
     /**
-     * Every fix's speed, accepted or rejected — the signal that decides the vehicular tier.
+     * Every raw fix and its speed, accepted or rejected — the signal that decides the
+     * vehicular tier.
      *
      * Previously the tier was raised by `MotionController` on any `MOVING` transition,
      * which meant a pedestrian got `vehicularIntervalMs` (12 s by default) instead of
@@ -521,19 +534,76 @@ internal class LocationStreamController(
      * acceptance pipeline already use: there is one definition of "vehicular" in the SDK
      * and this is a third consumer of it, not a fourth opinion.
      *
-     * Note what this deliberately does **not** do: it never lowers the tier. A vehicle
-     * stopped at a light reports zero speed for a minute and is not done driving, and a
-     * tier that fell on every stopped fix would rebuild the location request at every
+     * Note what this deliberately does **not** do: it never lowers the tier on a slow fix. A
+     * vehicle stopped at a light reports zero speed for a minute and is not done driving, and
+     * a tier that fell on every stopped fix would rebuild the location request at every
      * junction. Lowering is a motion-state decision — see [onStopPending] and
-     * [onStationary].
+     * [onStationary] — with [lapseVehicularTier] behind it for the stop the motion state
+     * never notices.
      */
-    fun onObservedSpeed(speedMps: Float) {
+    fun onObservedFix(fix: TrackFix, speedMps: Float) {
         val active = config ?: return
         if (!active.geolocation.adaptiveCadence) return
-        if (speedMps < constants.turnBurstMinSpeed) return
 
+        val fast = speedMps >= constants.turnBurstMinSpeed
+        if (fast) {
+            vehicularParked = false
+            setVehicular(true)
+        }
+        if (vehicular) lapseVehicularTier(active, fix, fast)
+    }
+
+    /**
+     * Drops the vehicular tier once the device has spent `motion.stopTimeoutMin` without
+     * leaving `motion.stationaryRadiusM`, whatever the motion state still says.
+     *
+     * [onStopPending] and [onStationary] are the ordinary way down, and both need the machine
+     * to leave `MOVING`. That takes an *accepted* fix that is not moving, or activity
+     * recognition reporting `STILL`. A phone carried indoors at the end of a drive can supply
+     * neither: the stationary filter rejects every fix it produces, heartbeats included. So
+     * the machine stayed `MOVING` and the tier stayed with it — a 2026-12-16 OPPO log has the
+     * 12 s cadence held for over half an hour within metres of where the drive ended.
+     *
+     * Judged on displacement, not on how long ago a fix last reported vehicular speed.
+     * [speedMps][onObservedFix] is the greater of Doppler and displacement over time, so a
+     * 30 m multipath hop between two 12 s fixes *is* 2.5 m/s, and a few of those an hour would
+     * keep a speed-based timer alive indefinitely. A hop does not leave the radius. Displacement
+     * also keeps the tier where it is still wanted: a jam crawling below vehicular speed covers
+     * the radius well inside the timeout.
+     *
+     * The fix's own accuracy widens the radius, so a Wi-Fi centroid 200 m away with a 300 m
+     * error circle is not evidence of having gone anywhere.
+     *
+     * Cadence only, and nothing is owed back ([vehicularParked] is cleared): the reported
+     * motion state is untouched, and the next fix at vehicular speed raises the tier again.
+     *
+     * @param fast this fix reports vehicular speed. It defers the drop by one fix rather than
+     *   cancelling it, so that a vehicle pulling away after a long standstill is not slowed
+     *   down by the very fix that shows it leaving.
+     */
+    private fun lapseVehicularTier(active: TrackerConfig, fix: TrackFix, fast: Boolean) {
+        val dwell = vehicularDwell
+        if (dwell == null || dwell.metresTo(fix) > active.motion.stationaryRadiusM + fix.accuracy) {
+            vehicularDwell = Dwell(fix.latitude, fix.longitude, fix.elapsedRealtimeNanos)
+            return
+        }
+        if (fast) return
+
+        // On the fixes' own clock: a batch is delivered late, and what counts is how long the
+        // device stayed put, not how long ago the OS said so. Floored because a timeout of 0
+        // is legal — it commits a stop at once — and here it would rebuild the request at
+        // every red light.
+        val timeoutMin = active.motion.stopTimeoutMin.coerceAtLeast(MIN_DWELL_MIN)
+        if (fix.elapsedRealtimeNanos - dwell.sinceNanos < timeoutMin * NANOS_PER_MINUTE) return
+
+        sdkLog {
+            logger.d(TAG, "Within ${active.motion.stationaryRadiusM} m for $timeoutMin min; dropping the vehicular tier")
+        }
         vehicularParked = false
-        setVehicular(true)
+        // Before the burst: while one is in force this changes nothing on the request, and
+        // clearing the burst then lands directly on the base tier — one rebuild, not two.
+        setVehicular(false)
+        clearTurning()
     }
 
     /**
@@ -567,6 +637,7 @@ internal class LocationStreamController(
         lastCallbackNanos = null
         vehicular = false
         vehicularParked = false
+        vehicularDwell = null
         turnRequests.clear()
         turning = false
         parked = false
@@ -635,6 +706,12 @@ internal class LocationStreamController(
         }
     }
 
+    /** A place and the moment the device was first seen there — see [lapseVehicularTier]. */
+    private class Dwell(val latitude: Double, val longitude: Double, val sinceNanos: Long) {
+        fun metresTo(fix: TrackFix): Double =
+            Haversine.metres(latitude, longitude, fix.latitude, fix.longitude)
+    }
+
     private companion object {
         const val TAG = "StreamController"
 
@@ -653,6 +730,10 @@ internal class LocationStreamController(
          */
         const val LIVENESS_SLACK_MS = 60_000L
 
+        /** Shortest dwell that can lapse the vehicular tier — see [lapseVehicularTier]. */
+        const val MIN_DWELL_MIN = 1
+
         const val NANOS_PER_MS = 1_000_000L
+        const val NANOS_PER_MINUTE = 60_000_000_000L
     }
 }

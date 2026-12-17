@@ -265,7 +265,7 @@ internal class MotionController(
         // the fix rate, for a walker whose track needs nothing of the kind.
         // `GeolocationConfig.vehicularIntervalMs` has always documented itself as the tier
         // used "once fixes report vehicle speed"; the tier is now raised from that speed,
-        // in `LocationStreamController.onObservedSpeed`.
+        // in `LocationStreamController.onObservedFix`.
         //
         // `onMoving` still restores a tier parked by a `STOP_PENDING`, so pulling away
         // from a junction does not wait for the next fix to measure speed again.

@@ -38,6 +38,27 @@ and validate the result. It covers every exported version, and a companion case 
 
 ### Added
 
+- **Battery-saver warning on the tracking notification** (`ServiceConfig.showBatterySaverWarning`,
+  default `true`). On many ROMs, Samsung's among them, battery saver turns GPS off whenever the
+  screen is off, and no app can opt out. Fused location then delivers only Wi-Fi and cell
+  positions, the accuracy gates reject them (`NLP_FALLBACK`, `POOR_ACCURACY`), and the map
+  draws a straight line from the last GPS fix to the next one taken with the screen on. A
+  Samsung export from 2026-12-16 had battery saver on all day, with GPS off when the screen
+  was off: 30 "no movement" pushes over the ten hours the screen was on 20 % of the time, none
+  over the three hours it was on 94 %. While `ProviderState.locationPowerSaveMode` is
+  `GPS_DISABLED_WHEN_SCREEN_OFF`, `ALL_DISABLED_WHEN_SCREEN_OFF` or
+  `THROTTLE_REQUESTS_WHEN_SCREEN_OFF`, the ongoing notification's body now says so, and a tap
+  on the body or on its button opens Battery Saver settings (the Settings root where the device
+  has no such page). Removed as soon as the mode clears. The title is untouched, the channel
+  stays `IMPORTANCE_LOW` so it never sounds, and the warning outranks the sync status line
+  while both apply. New `ServiceConfig` fields, all defaulted: `showBatterySaverWarning`,
+  `batterySaverWarningText`, `batterySaverActionLabel`; builder `.showBatterySaverWarning()`,
+  `.batterySaverWarning(text, actionLabel)`. `fieldtrack-core`'s manifest gains a `<queries>`
+  intent for `android.settings.BATTERY_SAVER_SETTINGS`. Each change emits a diagnostic,
+  `battery saver limits location with the screen off (<mode>); ...` or `battery saver no
+  longer limits location; ...`. **Behaviour change:** a host's own `notificationText` is
+  replaced by the warning while it applies; turn it off with `.showBatterySaverWarning(false)`.
+
 - **Parked cadence tier in `ADAPTIVE`** (`GeolocationConfig.stationaryIntervalMs`, default
   `300_000`; `stationaryAccuracy`, default `null` = `desiredAccuracy`). `ADAPTIVE` documented
   itself as "heartbeat-only while stationary" but kept the stream at `intervalMs` with high
@@ -372,6 +393,27 @@ and validate the result. It covers every exported version, and a companion case 
 
 ### Fixed
 
+- **A parked phone was fed a fix every 30 s by other apps' location requests.** The parked tier
+  raised the stream's interval to `stationaryIntervalMs` but left its floor at
+  `fastestIntervalMs` (30 s). The floor is what decides how often fixes computed for another
+  app's request are handed over as well, so any app with a faster request defeated the tier, and
+  each of those fixes held the wake lock for the full `wakeLockMs`. An OPPO export from
+  2026-12-16 showed it: 32 to 33 fixes per 16-minute window on the 300 s tier, and the CPU held
+  for 67 to 69 % of the time, against 7 fixes and 9 % in an earlier parked window. The floor now
+  rises with the interval. **Behaviour change:** while parked, the stream no longer picks up
+  those extra fixes, so a move that every wake path misses is noticed up to one parked interval
+  later, as documented, instead of sooner by luck. The host's own floor applies on every other
+  tier.
+- **The vehicular tier could outlive the drive.** It was dropped only when the motion state left
+  `MOVING`, which takes an accepted fix that is not moving, or activity recognition reporting
+  `STILL`. A phone indoors can give neither, because the stationary filter rejects its fixes. The
+  same export has the 12 s cadence held for over half an hour within metres of where a drive
+  ended. The tier now also drops once the device has stayed inside `motion.stationaryRadiusM` for
+  `motion.stopTimeoutMin` (at least one minute). This is judged on displacement and not on
+  reported speed, because a 30 m multipath hop between two 12 s fixes reads as vehicular speed.
+  A jam that crawls out of the radius keeps the tier. **Behaviour change:** after a standstill
+  that long, sampling resumes at `intervalMs` until a fix reports vehicular speed again. The
+  reported motion state is unchanged.
 - **Nothing recorded after an OEM kill when the service came back without its capture.** The
   capture resume ran once, from the service's start command, and returned without a word on
   three of its exits (already running, lifecycle lock held, no open session). If that one call

@@ -369,7 +369,7 @@ Builder methods for the whole blocks: `.geolocation()`, `.motion()`, `.service()
 | `accuracy` | `AccuracyConfig` | `BALANCED` profile | The accuracy meter — see [§5.6](#56-accuracyconfig) |
 | `distanceFilterM` | `Float` | `0f` | **Must stay 0.** A non-zero OS distance filter generates stationary drift; all thinning is done in software |
 | `intervalMs` | `Long` | `60_000` | Requested sampling interval |
-| `fastestIntervalMs` | `Long` | `30_000` | Fastest the OS may deliver. Must be ≤ `intervalMs` |
+| `fastestIntervalMs` | `Long` | `30_000` | Fastest the OS may deliver. Must be ≤ `intervalMs`. Not used on the parked tier, whose floor is its own interval |
 | `maxUpdateDelayMs` | `Long` | `60_000` | OS batching window |
 | `maxFixAgeMs` | `Long` | `10_000` | Older fixes are treated as stale |
 | `deliveryStalenessMs` | `Long` | `60_000` | Delivery-gap threshold |
@@ -478,6 +478,9 @@ Builder: `.useSignificantMotion()`, `.useStepCorroboration()`, `.useAcceleromete
 | `recoveryNotificationText` | `String` | `"Tap to resume location tracking"` | Tap-to-resume body |
 | `recoveryNotificationChannelId` | `String` | `"trackit_recovery"` | Channel id (`IMPORTANCE_DEFAULT`, separate from the quiet ongoing channel) |
 | `recoveryNotificationChannelName` | `String` | `"Tracking alerts"` | Channel name shown in system settings |
+| `showBatterySaverWarning` | `Boolean` | `true` | While battery saver turns GPS (or all location) off, or throttles it, with the screen off, the ongoing notification's text becomes a warning, and the body and a button open Battery Saver settings. Removed when battery saver stops limiting location. Title unchanged; never sounds |
+| `batterySaverWarningText` | `String` | `"Battery Saver is limiting location while the screen is off. Turn it off to record your full route."` | Warning text |
+| `batterySaverActionLabel` | `String` | `"Turn off Battery Saver"` | Button label. The button opens the settings page; it cannot switch battery saver off itself |
 | `powerReportIntervalMin` | `Int` | `15` | How often a session emits `PowerReported` (battery drain, screen-on time, SDK spend). `0` disables |
 
 Builder: `.foregroundService()`, `.stopOnTerminate()`, `.startOnBoot()`, `.healthLoopMs()`,
@@ -485,7 +488,7 @@ Builder: `.foregroundService()`, `.stopOnTerminate()`, `.startOnBoot()`, `.healt
 `.deadTrackerMovingMin()`, `.deadTrackerStationaryMin()`, `.wakeLockMs()`,
 `.notification(title, text)`, `.notificationChannel(id, name)`, `.notificationSmallIconResName()`,
 `.showRecoveryNotification()`, `.recoveryNotification(title, text)`, `.recoveryNotificationChannel(id, name)`,
-`.powerReportIntervalMin()`.
+`.showBatterySaverWarning()`, `.batterySaverWarning(text, actionLabel)`, `.powerReportIntervalMin()`.
 
 ### 5.6 `AccuracyConfig`
 

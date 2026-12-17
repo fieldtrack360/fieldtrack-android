@@ -155,7 +155,18 @@ public enum class LocationPowerSaveMode {
     THROTTLE_REQUESTS_WHEN_SCREEN_OFF,
 
     /** Battery saver is on, and the platform cannot say what it does (below API 28, or a value this SDK does not know). */
-    UNKNOWN,
+    UNKNOWN;
+
+    /**
+     * Whether this mode costs a screen-off session its fixes or their accuracy: the modes
+     * the tracking notification warns about (`ServiceConfig.showBatterySaverWarning`).
+     * `FOREGROUND_ONLY` is not one, since the foreground service counts as foreground, and
+     * `UNKNOWN` is not either, since nothing says what it does.
+     */
+    internal val limitsScreenOffTracking: Boolean
+        get() = this == GPS_DISABLED_WHEN_SCREEN_OFF ||
+            this == ALL_DISABLED_WHEN_SCREEN_OFF ||
+            this == THROTTLE_REQUESTS_WHEN_SCREEN_OFF
 }
 
 /**

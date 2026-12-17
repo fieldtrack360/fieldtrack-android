@@ -329,7 +329,7 @@ internal class SessionTeardown(
         motionController.stop()
         ingestor.onAcceptedPoint = null
         ingestor.onTurnBurst = null
-        ingestor.onObservedSpeed = null
+        ingestor.onObservedFix = null
         ingestor.stop()
 
         // Sensors and system-registered wakes come down in the SAME teardown as the

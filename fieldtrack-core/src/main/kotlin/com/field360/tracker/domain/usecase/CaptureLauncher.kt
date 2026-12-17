@@ -227,8 +227,8 @@ internal class CaptureLauncher(
      * instead of permanently on.
      */
     private fun wireObservedSpeed(gyroArmed: Boolean) {
-        ingestor.onObservedSpeed = { speedMps ->
-            streamController.onObservedSpeed(speedMps)
+        ingestor.onObservedFix = { fix, speedMps ->
+            streamController.onObservedFix(fix, speedMps)
             if (gyroArmed) gyroTurnMonitor.onSpeed(speedMps)
         }
     }

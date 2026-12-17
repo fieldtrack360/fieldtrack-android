@@ -554,7 +554,7 @@ Builder methods for the whole blocks: `.geolocation()`, `.motion()`, `.service()
 | `accuracy` | `AccuracyConfig` | `BALANCED` profile | The accuracy meter — see [§5.6](#56-accuracyconfig) |
 | `distanceFilterM` | `Float` | `0f` | **Must stay 0.** A non-zero OS distance filter generates stationary drift; all thinning is done in software |
 | `intervalMs` | `Long` | `60_000` | Requested sampling interval |
-| `fastestIntervalMs` | `Long` | `30_000` | Fastest the OS may deliver. Must be ≤ `intervalMs` |
+| `fastestIntervalMs` | `Long` | `30_000` | Fastest the OS may deliver, fixes computed for other apps' requests included. Must be ≤ `intervalMs`. On the parked tier the floor is the parked interval instead |
 | `maxUpdateDelayMs` | `Long` | `60_000` | OS batching window |
 | `maxFixAgeMs` | `Long` | `10_000` | Older fixes are treated as stale |
 | `deliveryStalenessMs` | `Long` | `60_000` | Delivery-gap threshold |
@@ -582,13 +582,14 @@ Builder methods for the whole blocks: `.geolocation()`, `.motion()`, `.service()
 
 | Tier | Raised by | Dropped by |
 |---|---|---|
-| vehicular | A fix reporting **≥ 2.5 m/s** — the same threshold the turn burst and the gyroscope use. Not the `MOVING` motion state: walking is moving and is not vehicular | `STOP_PENDING` — the moment fixes stop reporting movement, not `stopTimeoutMin` later |
+| vehicular | A fix reporting **≥ 2.5 m/s** — the same threshold the turn burst and the gyroscope use. Not the `MOVING` motion state: walking is moving and is not vehicular | `STOP_PENDING` — the moment fixes stop reporting movement, not `stopTimeoutMin` later. Also `stopTimeoutMin` without leaving `stationaryRadiusM`, for a stop the motion state never notices |
 | turn burst | `TurnDetector` (GNSS heading) or `GyroTurnMonitor` (yaw rate), whichever sees the corner first | Both releasing it, or a stop |
 | parked (`ADAPTIVE` only) | `STATIONARY`; or `stopTimeoutMin` with no movement since the session opened (a session started, or revived after an OEM kill, at a desk never reaches `STATIONARY`) | `MOVING` — significant motion, activity recognition, the stationary geofence, or a parked fix that reads as moving. Any faster tier also outranks it while in force |
 
 A tier dropped at `STOP_PENDING` is *parked*, not forgotten: pulling away restores it on the
 `MOVING` transition rather than waiting for another fix to measure speed. A committed stop
-(`STATIONARY`) clears the claim, so whatever moves next earns the tier from speed again.
+(`STATIONARY`) clears the claim, so whatever moves next earns the tier from speed again. So does
+a tier dropped for staying inside `stationaryRadiusM`.
 
 The battery difference between the three modes is mostly whether the location stream keeps
 sampling while the device is parked. `CONTINUOUS` keeps it at `intervalMs`. `ADAPTIVE` keeps
@@ -686,6 +687,9 @@ Builder: `.useSignificantMotion()`, `.useStepCorroboration()`, `.useGyroTurnPred
 | `recoveryNotificationText` | `String` | `"Tap to resume location tracking"` | Tap-to-resume body |
 | `recoveryNotificationChannelId` | `String` | `"trackit_recovery"` | Channel id (`IMPORTANCE_DEFAULT`, separate from the quiet ongoing channel) |
 | `recoveryNotificationChannelName` | `String` | `"Tracking alerts"` | Channel name shown in system settings |
+| `showBatterySaverWarning` | `Boolean` | `true` | While `ProviderState.locationPowerSaveMode` is `GPS_DISABLED_WHEN_SCREEN_OFF`, `ALL_DISABLED_WHEN_SCREEN_OFF` or `THROTTLE_REQUESTS_WHEN_SCREEN_OFF`, the ongoing notification's body becomes `batterySaverWarningText`, and a tap on the body or on the button opens Battery Saver settings (the Settings root on a device without that page). Removed as soon as the mode clears. The title is untouched, the channel stays `IMPORTANCE_LOW`, and the warning outranks the sync status line. Each change is logged as a `Diagnostic`. See below |
+| `batterySaverWarningText` | `String` | `"Battery Saver is limiting location while the screen is off. Turn it off to record your full route."` | Warning body |
+| `batterySaverActionLabel` | `String` | `"Turn off Battery Saver"` | Button label. The button opens the settings page; it cannot switch battery saver off itself |
 | `showSyncStatusInNotification` | `Boolean` | `false` | **Diagnostic — leave off in a shipping app.** Layers a live upload-queue line onto the subtitle and body while tracking; the title is untouched. See below |
 | `syncNotificationSubText` | `String?` | `null` | The **subtitle** shown beside `notificationTitle` while the sync line is on screen. `null` = no subtitle. Rendered with `setSubText`; never replaces the title |
 | `syncNotificationText` | `String` | `"unsynced {pending} · last upload {age}"` | The sync line template. See the token table below. Ignored unless `showSyncStatusInNotification` is on |
@@ -696,8 +700,17 @@ Builder: `.foregroundService()`, `.stopOnTerminate()`, `.startOnBoot()`, `.healt
 `.deadTrackerMovingMin()`, `.deadTrackerStationaryMin()`, `.wakeLockMs()`,
 `.notification(title, text)`, `.notificationChannel(id, name)`, `.notificationSmallIconResName()`,
 `.showRecoveryNotification()`, `.recoveryNotification(title, text)`,
-`.recoveryNotificationChannel(id, name)`, `.showSyncStatusInNotification()`, `.syncNotification(subText, text)`,
-`.powerReportIntervalMin()`.
+`.recoveryNotificationChannel(id, name)`, `.showBatterySaverWarning()`, `.batterySaverWarning(text, actionLabel)`,
+`.showSyncStatusInNotification()`, `.syncNotification(subText, text)`, `.powerReportIntervalMin()`.
+
+**Why the battery-saver warning is on by default.** On many ROMs, Samsung's among them,
+battery saver switches GPS off whenever the screen is off, and no app can opt out: the bypass
+is a system-only permission. Fused location then has only Wi-Fi and cell positions to give,
+the accuracy gates reject them, and the route is drawn as a straight line between fixes taken
+with the screen on. Only the user can turn battery saver off, so the SDK says so where the user
+looks. A host that already warns in its own UI can turn it off with
+`.showBatterySaverWarning(false)`, and should translate the wording with
+`.batterySaverWarning(text, actionLabel)` otherwise.
 
 #### The upload-status notification
 

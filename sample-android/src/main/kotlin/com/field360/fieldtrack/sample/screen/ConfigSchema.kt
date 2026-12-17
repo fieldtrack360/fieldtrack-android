@@ -668,6 +668,24 @@ fun configGroups(): List<ConfigGroup> = listOf(
                 { c, v -> c.copy(service = c.service.copy(notificationSmallIconResName = v)) },
             ),
             bool(
+                "showBatterySaverWarning",
+                "body warns + button opens Battery Saver while it cuts GPS with the screen off",
+                { it.service.showBatterySaverWarning },
+                { c, v -> c.copy(service = c.service.copy(showBatterySaverWarning = v)) },
+            ),
+            stringField(
+                "batterySaverWarningText",
+                "",
+                { it.service.batterySaverWarningText },
+                { c, v -> c.copy(service = c.service.copy(batterySaverWarningText = v)) },
+            ),
+            stringField(
+                "batterySaverActionLabel",
+                "opens the settings page; cannot switch anything itself",
+                { it.service.batterySaverActionLabel },
+                { c, v -> c.copy(service = c.service.copy(batterySaverActionLabel = v)) },
+            ),
+            bool(
                 "showSyncStatusInNotification",
                 "upload queue in the subtitle and body. Title untouched. Diagnostic",
                 { it.service.showSyncStatusInNotification },

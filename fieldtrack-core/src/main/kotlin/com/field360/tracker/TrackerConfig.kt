@@ -528,6 +528,19 @@ public data class TrackerConfig(
                 )
             }
 
+        /** See [ServiceConfig.showBatterySaverWarning]. On by default. */
+        public fun showBatterySaverWarning(value: Boolean): Builder =
+            apply { service = service.copy(showBatterySaverWarning = value) }
+
+        /** Wording of the battery-saver warning: the description line and the button label. */
+        public fun batterySaverWarning(text: String, actionLabel: String): Builder =
+            apply {
+                service = service.copy(
+                    batterySaverWarningText = text,
+                    batterySaverActionLabel = actionLabel,
+                )
+            }
+
         /** Diagnostic only — see [ServiceConfig.showSyncStatusInNotification]. */
         public fun showSyncStatusInNotification(value: Boolean): Builder =
             apply { service = service.copy(showSyncStatusInNotification = value) }
@@ -777,7 +790,8 @@ public data class GeolocationConfig(
      * gone `motion.stopTimeoutMin` without moving — a session started, or revived after an
      * OEM kill, at a desk never passes through `STATIONARY` at all. OS batching is off on
      * this tier: one fix per window has nothing to batch, and holding it for another
-     * interval would only deliver it later. Capped at half of
+     * interval would only deliver it later. [fastestIntervalMs] does not apply either: the
+     * floor is this interval, so another app's faster request cannot feed the tier. Capped at half of
      * `service.deadTrackerStationaryMin`, so the watchdog never reports a healthy parked
      * device dead between two of its own fixes.
      *
@@ -1035,6 +1049,37 @@ public data class ServiceConfig(
      */
     val recoveryNotificationChannelId: String = "trackit_recovery",
     val recoveryNotificationChannelName: String = "Tracking alerts",
+    /**
+     * Turn the ongoing notification into a warning while battery saver is cutting location
+     * with the screen off, with a button that opens the Battery Saver settings page.
+     *
+     * Battery saver on many ROMs, Samsung's among them, switches GPS off whenever the screen
+     * is off. No app can opt out: the bypass is a system-only permission. The fused provider
+     * is left with Wi-Fi and cell positions, the accuracy gates reject them, and the map
+     * draws one straight line from the last GPS fix to the next one taken with the screen on.
+     * A Samsung export from 2026-12-16 had battery saver on all day: 30 "no movement" pushes
+     * over the ten hours the screen was on 20 % of the time, none over the three hours it
+     * was on 94 %. Only the user can switch it off, and this notification is the one piece
+     * of SDK surface they read.
+     *
+     * Shown while `ProviderState.locationPowerSaveMode` is `GPS_DISABLED_WHEN_SCREEN_OFF`,
+     * `ALL_DISABLED_WHEN_SCREEN_OFF` or `THROTTLE_REQUESTS_WHEN_SCREEN_OFF`, and removed as
+     * soon as it is not. Not for `FOREGROUND_ONLY`, which leaves a running foreground
+     * service alone, nor `UNKNOWN`, where the platform cannot say what battery saver does.
+     *
+     * [notificationTitle] stays. [batterySaverWarningText] takes the description, ahead of
+     * the upload status line when both apply, and a tap on the body or on the
+     * [batterySaverActionLabel] button opens Battery Saver's settings page (the Settings
+     * root on a device without one). The channel is still [notificationChannelId]'s
+     * `IMPORTANCE_LOW`: the warning never sounds or pops up, it is there when the user
+     * pulls the shade.
+     */
+    val showBatterySaverWarning: Boolean = true,
+    /** The description line while the battery-saver warning is up. */
+    val batterySaverWarningText: String =
+        "Battery Saver is limiting location while the screen is off. Turn it off to record your full route.",
+    /** The button on the battery-saver warning. It opens the settings page; it cannot switch anything itself. */
+    val batterySaverActionLabel: String = "Turn off Battery Saver",
     /**
      * Replace [notificationText] with a live upload-queue status while tracking:
      * `unsynced 42 · last upload 21m ago`.
