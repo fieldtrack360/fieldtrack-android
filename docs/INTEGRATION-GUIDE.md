@@ -530,28 +530,116 @@ exemption does not cover it. While it is off, the ROM may kill tracking with the
 service running, and may block the restart after a kill or a reboot.
 
 No app can turn the switch on, and none can read its state. **The SDK never opens the screen by
-itself; your app must.** Do it during onboarding, before the first session:
+itself; your app must.** It needs no manifest entry: the SDK's `<queries>` merge into your app.
+
+#### Which phones have it
+
+| Brand | Switch | `oemBackgroundSettingsIntent()` |
+|---|---|---|
+| Xiaomi, Redmi, Poco | Autostart | Autostart list |
+| OPPO, realme, OnePlus | Auto-launch | Startup list on older ROMs. Screen names for newer ColorOS are not confirmed on a device |
+| vivo, iQOO | Autostart | Background startup list |
+| Huawei, Honor | App launch | Startup list |
+| Tecno, Infinix, itel | Auto-start management | Phone Master. Not confirmed on a device |
+| Asus | Auto-start manager | Mobile Manager |
+| Samsung | None on most models; uses *Sleeping apps* | Battery screen |
+| Meizu, some Lenovo | Autostart / background management | `null` |
+| Pixel, Motorola, Nokia, Sony | None | `null` |
+
+Any brand can return `null` when a ROM update moves the screen. Open `appSettingsIntent()` then.
+The menu path for each brand is in
+[DEVICE-TRACKING-FAILURE-MATRIX §2](DEVICE-TRACKING-FAILURE-MATRIX.md#2-oem-battery-managers--the-aggressive-roms).
+
+#### Step 1 — add a helper
 
 ```kotlin
-fun openAutostartSettings(activity: Activity) {
-    val permissions = tracker.permissions()
-    val opened = permissions.oemBackgroundSettingsIntent()
-        ?.let { intent -> runCatching { activity.startActivity(intent) }.isSuccess }
-        ?: false
-    if (!opened) activity.startActivity(permissions.appSettingsIntent())
+object BackgroundSetup {
+    private const val PREFS = "background_setup"
+    private const val KEY_ASKED = "autostart_asked"
+
+    private val brands = setOf(
+        "xiaomi", "redmi", "poco", "oppo", "realme", "oneplus", "vivo", "iqoo",
+        "huawei", "honor", "tecno", "infinix", "itel", "asus", "samsung",
+        "meizu", "lenovo",
+    )
+
+    fun shouldAsk(context: Context): Boolean =
+        Build.MANUFACTURER.lowercase() in brands && !prefs(context).getBoolean(KEY_ASKED, false)
+
+    fun markAsked(context: Context) =
+        prefs(context).edit().putBoolean(KEY_ASKED, true).apply()
+
+    fun openAutostart(activity: Activity) {
+        val permissions = Tracker.getInstance(activity).permissions()
+        val opened = permissions.oemBackgroundSettingsIntent()
+            ?.let { intent -> runCatching { activity.startActivity(intent) }.isSuccess }
+            ?: false
+        if (!opened) activity.startActivity(permissions.appSettingsIntent())
+    }
+
+    fun openBattery(activity: Activity) {
+        val permissions = Tracker.getInstance(activity).permissions()
+        runCatching { activity.startActivity(permissions.batteryOptimizationSettingsIntent()) }
+            .onFailure { activity.startActivity(permissions.appSettingsIntent()) }
+    }
+
+    private fun prefs(context: Context) =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 }
 ```
 
-- **Keep the catch.** These are private OEM screens. The SDK skips any that is missing, not
-  exported, or guarded by a permission you lack, but a ROM can still refuse the launch.
-- **Explain first.** Show a dialog that says what to turn on: Autostart, and battery set to
-  *No restrictions* or *Unrestricted*. Menu paths for each brand are in
-  [DEVICE-TRACKING-FAILURE-MATRIX §2](DEVICE-TRACKING-FAILURE-MATRIX.md).
-- **Store that you asked.** You cannot check the result, so keep your own flag, and leave a
-  button in your settings screen.
+**Keep the `runCatching`.** These are private OEM screens. The SDK skips any that is missing, not
+exported, or guarded by a permission you lack, but a ROM can still refuse the launch with a
+`SecurityException`.
 
-It reduces kills; it does not rule them out. Pair it with remote wake
-([§12.4](#124-remote-wake--fcm)).
+#### Step 2 — ask before the first session
+
+Call this from your Activity once location permission is granted. `startTracking()` stands for
+your own start code:
+
+```kotlin
+private fun askAutostartThenStart() {
+    if (!BackgroundSetup.shouldAsk(this)) {
+        startTracking()
+        return
+    }
+    val steps = if (Build.MANUFACTURER.equals("samsung", ignoreCase = true)) {
+        "Add this app to \"Never sleeping apps\" and set Battery to Unrestricted."
+    } else {
+        "Turn on Autostart (or Auto-launch) for this app and set Battery to No restrictions."
+    }
+    AlertDialog.Builder(this)
+        .setTitle("Keep tracking on")
+        .setMessage("Your phone may stop tracking in the background. $steps")
+        .setPositiveButton("Open settings") { _, _ ->
+            BackgroundSetup.markAsked(this)
+            BackgroundSetup.openAutostart(this)
+        }
+        .setNegativeButton("Later") { _, _ -> startTracking() }
+        .show()
+}
+```
+
+"Open settings" leaves your app, so the user starts tracking after coming back. "Later" does not
+set the flag, so the dialog shows again at the next start.
+
+#### Step 3 — keep it reachable
+
+Put two permanent buttons in your settings screen, **Autostart** (`openAutostart`) and
+**Battery** (`openBattery`). The flag records only that you asked, not what the user did.
+
+#### Step 4 — add remote wake
+
+Autostart reduces kills; it does not rule them out. Let your server restart tracking after one:
+[§12.4](#124-remote-wake--fcm).
+
+#### Check it on a phone
+
+1. Turn autostart on, start tracking, swipe the app from recents and travel for 10 minutes.
+   Points should keep arriving.
+2. Reboot and unlock the phone. The open session should resume (`startOnBoot`, on by default).
+3. Do not test with **Force stop**. Android then blocks every restart, FCM included, until the
+   user opens the app.
 
 ---
 
@@ -1738,8 +1826,8 @@ notification, which counts.
 **What it cannot do.** It cannot reach an app that has been **force-stopped**. Android does not
 deliver FCM to a stopped package until the user opens it again. Some OEM killers (ColorOS
 `o-kill`, some MIUI paths) amount to a force-stop. On those devices only exempting the app from
-battery optimisation, and enabling the OEM's auto-launch or background-activity toggle, keeps
-tracking alive.
+battery optimisation, and enabling the OEM's auto-launch or background-activity toggle
+([§4.4](#44-oem-autostart)), keeps tracking alive.
 
 **Cold start.** `firebase-messaging` adds `FirebaseInitProvider` to every cold start of your
 process, and that runs inside the window before the tracking service must promote to the
@@ -3818,7 +3906,7 @@ fire and the runtime waiver already applies.
 | `assembleRelease` fails on `FieldTrackSecurityDisabled` | A release source set disables the integrity layer | Move the override to `src/debug/` ([§20.6](#206-build-time-checks)) |
 | Live map jumps backwards | Drawing a stale frame | Drop any `LiveTrackUpdate` whose `sequence` is not newer than the last drawn |
 | A straight line at the very start of a session, from a spot the device never was | Fixed. A cold receiver's first fix, often a Wi-Fi or cell centroid, was stored as `Init` unchecked and became the track's first vertex | Update the SDK. A first fix worse than `accuracyRecoveryTrust` is now held as `Init Held`, for at most `maxHardRejectRun` fixes. Confirm on an old build: the session's first point has `accuracy` over 25 m with `hasSpeed` and `hasBearing` both false |
-| Long straight lines on the map, with nothing recorded in between | The process was frozen, killed or in Doze. Look in the device log for `ProcessExit` (`o-kill`, `PACKAGE_UPDATED`) and gaps between `DEVICE_LOCATION` re-inits | Exempt the app from battery optimisation and enable the OEM auto-launch toggle; wire remote wake ([§12.4](#124-remote-wake--fcm)); draw time gaps as breaks on your map, not as travel |
+| Long straight lines on the map, with nothing recorded in between | The process was frozen, killed or in Doze. Look in the device log for `ProcessExit` (`o-kill`, `PACKAGE_UPDATED`) and gaps between `DEVICE_LOCATION` re-inits | Exempt the app from battery optimisation and enable the OEM auto-launch toggle ([§4.4](#44-oem-autostart)); wire remote wake ([§12.4](#124-remote-wake--fcm)); draw time gaps as breaks on your map, not as travel |
 | `unknown_geofence:fieldtrack-stationary`, then minutes with no points while driving | Fixed. The stationary wake fence could stay registered with Play Services after the SDK lost its record of it, and the exit was dropped | Update the SDK. The exit now wakes tracking whether or not the record exists ([§11](#11-geofences)) |
 | Server sends idle pushes but `last_seen` never moves | Nothing on the device handles them, the message has a `notification` block, or it is not high priority | Handle it with `Tracker.wake()` and send data-only, high-priority messages ([§12.4](#124-remote-wake--fcm)) |
 | `remote wake: ALIVE` on every push, power reports read `cadence off`, no `capture resumed` after a `ProcessExit` | Fixed. The sticky restart after an OEM kill brought the service back without its capture, and nothing retried the resume | Update the SDK. The health loop and `Tracker.wake()` now resume capture; look for `Capture pipeline missing …` and `capture resumed for session … by the health check` / `by the remote wake` lines, and `remote wake: REVIVED` |
