@@ -48,10 +48,16 @@ internal class SyncScheduler(
     private val queue: UploadQueueStats,
     private val clock: Clock,
     private val logger: TrackLogger,
+    /** Reaches `fieldtrack-sync` in a process where it has not registered anything. */
+    private val wakeSync: () -> Unit = {},
 ) {
 
     @Volatile
     private var trigger: SyncTrigger? = null
+
+    /** Whether the sync module has spoken in this process, even to say "nothing to trigger". */
+    @Volatile
+    private var everRegistered = false
 
     @Volatile
     private var lastRequestMs = 0L
@@ -75,10 +81,28 @@ internal class SyncScheduler(
     /** Null clears it — `autoSync = false`, or a 401/403 that tore the config down. */
     fun register(trigger: SyncTrigger?) {
         this.trigger = trigger
+        everRegistered = true
         lastRequestMs = 0L
         sdkLog {
             logger.d(TAG, if (trigger == null) "Sync trigger cleared" else "Sync trigger registered")
         }
+    }
+
+    /**
+     * Capture was resumed after the process was killed.
+     *
+     * A trigger lives in memory, so it died with the old process, and it comes back only when
+     * the host calls `TrackerSync.configure()`. A host that does that from a screen will not
+     * do it here: the drive is recorded and none of it is uploaded until somebody opens the
+     * app. This asks the sync module to restore its own saved config and register again.
+     *
+     * Sent only from a resume, never from `start()`. A host that starts a session is running,
+     * and may be about to configure a different user; the saved config is the last one's.
+     */
+    fun onCaptureResumed() {
+        if (everRegistered) return
+        sdkLog { logger.d(TAG, "Capture resumed with no sync trigger; asking the sync module to restore") }
+        wakeSync()
     }
 
     /**

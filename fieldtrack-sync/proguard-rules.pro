@@ -15,6 +15,8 @@
 -keep public class com.field360.traker.sync.SyncConfig { public protected *; }
 -keep public class com.field360.traker.sync.SyncConfig$Builder { public protected *; }
 -keep public class com.field360.traker.sync.SyncConfig$Companion { public protected *; }
+-keep public class com.field360.traker.sync.AuthExpiredPolicy { public protected *; }
+-keep public interface com.field360.traker.sync.CredentialProvider { public protected *; }
 -keep public class com.field360.traker.sync.SyncTransport { public protected *; }
 -keep public class com.field360.traker.sync.SyncRequest { public protected *; }
 -keep public class com.field360.traker.sync.SyncResponse { public protected *; }
@@ -61,6 +63,10 @@
 -keep public class com.field360.traker.sync.LogDeviceInfo$Companion { public protected *; }
 -keep public class com.field360.traker.sync.LogEntryDto { public protected *; }
 -keep public class com.field360.traker.sync.LogEntryDto$Companion { public protected *; }
+
+# Instantiated by name from this module's manifest. AGP derives the same rule; restated here
+# for the reason given in fieldtrack-core's copy.
+-keep class com.field360.traker.sync.SyncReviveReceiver { <init>(); }
 
 # WorkManager instantiates SyncWorker reflectively; the dependency's own consumer rule
 # does not run in this library-mode pass.

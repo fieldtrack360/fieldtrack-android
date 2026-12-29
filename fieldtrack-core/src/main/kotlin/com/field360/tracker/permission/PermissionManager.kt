@@ -202,10 +202,15 @@ public class PermissionManager internal constructor(
      * onboarding on those brands, and tell them what to flip there: Autostart on, and
      * battery / background activity set to "No restrictions" or "Allow".
      *
-     * Needs no permission. Every candidate is resolved before it is returned, so a
-     * non-null intent is safe to launch; `null` means this manufacturer has no known
-     * screen or the ROM moved it — fall back to [appSettingsIntent]. There is no way to
-     * read the toggle's state back, so the host must track whether it has asked.
+     * Needs no permission. Every candidate is resolved before it is returned, and one that
+     * is not exported or needs a permission this app lacks is skipped. `null` means this
+     * manufacturer has no known screen or the ROM moved it — fall back to
+     * [appSettingsIntent].
+     *
+     * **Still wrap the launch in a `try`/`catch`** and use the same fallback: these are
+     * private OEM screens, and a ROM may refuse one in its own code with a
+     * `SecurityException` that no check made here can predict. There is no way to read the
+     * toggle's state back, so the host must track whether it has asked.
      */
     public fun oemBackgroundSettingsIntent(): Intent? = OemBackgroundSettings.intent(context)
 

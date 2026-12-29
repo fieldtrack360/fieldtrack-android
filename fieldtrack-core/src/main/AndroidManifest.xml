@@ -29,6 +29,7 @@
     -->
     <queries>
         <package android:name="com.miui.securitycenter" />
+        <package android:name="com.oplus.safecenter" />
         <package android:name="com.coloros.safecenter" />
         <package android:name="com.oppo.safe" />
         <package android:name="com.coloros.oppoguardelf" />
@@ -39,6 +40,7 @@
         <package android:name="com.samsung.android.sm_cn" />
         <package android:name="com.huawei.systemmanager" />
         <package android:name="com.asus.mobilemanager" />
+        <package android:name="com.transsion.phonemaster" />
         <!-- The battery-saver warning's button (ServiceConfig.showBatterySaverWarning):
              without this, API 30+ hides the Settings activity from resolveActivity and the
              button falls back to the Settings root on every device. -->

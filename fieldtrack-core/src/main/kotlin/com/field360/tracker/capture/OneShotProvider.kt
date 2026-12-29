@@ -122,6 +122,24 @@ internal class OneShotProvider(
         }
     }
 
+    /**
+     * The provider's last fix, for a [capture] that produced none.
+     *
+     * Never fed to the ingestor: the stream has already seen this fix, or was not running
+     * when it was taken. It passes the same [FixMapper] checks as a fresh fix, mock policy
+     * included, and keeps its own timestamp so the caller can see how old it is.
+     *
+     * @return `null` when there is no such fix or it is older than [LAST_KNOWN_MAX_AGE_MS].
+     */
+    suspend fun lastKnown(config: TrackerConfig): TrackFix? {
+        val location = withTimeoutOrNull(LAST_KNOWN_TIMEOUT_MS) {
+            locationSource.lastKnown(config.geolocation)
+        } ?: return null
+        val fix = fixMapper.map(location, config.geolocation.mockLocationPolicy, LAST_KNOWN_MAX_AGE_MS)
+        if (fix != null) sdkLog { logger.d(TAG, "No fresh fix; using the last known one") }
+        return fix
+    }
+
     /** Cleared on a successful stream fix or a new session, so the cap is per-outage. */
     fun resetFailures() {
         consecutiveFailures = 0
@@ -133,5 +151,11 @@ internal class OneShotProvider(
 
         /** Same ceiling as `LocationStreamController.FLUSH_TIMEOUT_MS`, for the same reason. */
         const val FLUSH_TIMEOUT_MS = 2_000L
+
+        /** Older than this, a position is no use as the answer to "where is the device now". */
+        const val LAST_KNOWN_MAX_AGE_MS = 120_000L
+
+        /** A cache read; it only takes this long if Play services is not answering. */
+        const val LAST_KNOWN_TIMEOUT_MS = 2_000L
     }
 }

@@ -27,17 +27,14 @@ import java.util.concurrent.TimeUnit
  *
  * Workers are constructed by WorkManager, so there is no constructor to wire — the graph
  * is looked up from the application context instead. The property that matters is that
- * **the host does nothing**: no `Configuration.Provider` and no custom `WorkerFactory` to
- * install. That was the argument for `EntryPointAccessors` over `@HiltWorker` when this
- * used Hilt, and it is the same argument now that there is no Hilt at all.
+ * **the host installs no custom `WorkerFactory`**. That was the argument for
+ * `EntryPointAccessors` over `@HiltWorker` when this used Hilt, and it is the same argument
+ * now that there is no Hilt at all.
  *
- * That promise used to rest on WorkManager's default `androidx.startup` initialiser being
- * present. It no longer does, and deliberately: a host is encouraged to delete that
- * ContentProvider so its work does not run on the main thread of every cold start, inside
- * the start-foreground deadline `TrackingService` is racing. Every handle below therefore
- * goes through [WorkManagerAccess], which initialises WorkManager on first use when
- * nothing else has — so the host's side of the opt-in stays a manifest block with no
- * Kotlin behind it.
+ * A host may delete WorkManager's `androidx.startup` initialiser so that its work does not
+ * run on the main thread of every cold start, inside the start-foreground deadline
+ * `TrackingService` is racing. Every handle below therefore goes through
+ * [WorkManagerAccess], which also explains what such a host has to add.
  */
 private fun Context.trackItGraph(): TrackerGraph = TrackerGraph.get(applicationContext)
 

@@ -17,7 +17,12 @@ internal class FixMapper(
     private val clock: Clock,
 ) {
 
-    /** @return `null` when the fix is unusable; the caller simply drops it. */
+    /**
+     * @param maxDeliveryAgeMs how old a fix may be. The default suits a fix that is supposed
+     *   to say where the device is now. The stream passes more: a batch the OS held back while
+     *   the phone slept is late, not wrong. See `LocationStreamController.restart`.
+     * @return `null` when the fix is unusable; the caller simply drops it.
+     */
     fun map(location: Location, policy: MockPolicy, maxDeliveryAgeMs: Long = MAX_DELIVERY_AGE_MS): TrackFix? {
         // EC-33: the OS replays cached fixes on resume and flushes batched backlogs.
         // Age is measured on the monotonic clock, never on wall time.
@@ -63,14 +68,16 @@ internal class FixMapper(
         )
     }
 
-    private companion object {
+    companion object {
+        /** Past this, a fix no longer says where the device is; it says where it was. */
         const val MAX_DELIVERY_AGE_MS = 60_000L
-        const val NANOS_PER_MILLI = 1_000_000L
-        const val MIN_ACCURACY_M = 1f
-        const val MAX_ACCURACY_M = 10_000f
-        const val MIN_LAT = -90.0
-        const val MAX_LAT = 90.0
-        const val MIN_LNG = -180.0
-        const val MAX_LNG = 180.0
+
+        private const val NANOS_PER_MILLI = 1_000_000L
+        private const val MIN_ACCURACY_M = 1f
+        private const val MAX_ACCURACY_M = 10_000f
+        private const val MIN_LAT = -90.0
+        private const val MAX_LAT = 90.0
+        private const val MIN_LNG = -180.0
+        private const val MAX_LNG = 180.0
     }
 }

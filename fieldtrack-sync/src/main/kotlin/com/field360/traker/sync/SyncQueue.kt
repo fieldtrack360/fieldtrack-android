@@ -255,6 +255,9 @@ public class SyncQueue internal constructor(
         /** Configured, but nothing to upload through. Unreachable in practice. */
         internal const val REASON_NO_TRANSPORT = "no transport"
 
+        /** Every attempt was rejected, and each time the host had already moved on. */
+        internal const val REASON_CREDENTIAL_REPLACED = "credential replaced during upload"
+
         const val TAG = "SyncQueue"
         const val MAX_BATCHES_PER_DRAIN = 20
         const val HTTP_UNAUTHORIZED = 401

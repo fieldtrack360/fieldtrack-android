@@ -97,6 +97,8 @@ internal class FixIngestor(
         val cadenceTierMs: Long?,
         /** Offered through [offerOutOfBand]: settled against the stream before it is judged. */
         val outOfBand: Boolean = false,
+        /** Delivered long after it was taken — see [offer]. */
+        val late: Boolean = false,
     ) : Inbox
 
     /** What the consumer drains: a fix, or the deadline on a held out-of-band one. */
@@ -141,6 +143,20 @@ internal class FixIngestor(
     private var odometerBaseMeters = 0.0
     private var session: TrackSession? = null
     private var lastElapsedNanos = 0L
+
+    /**
+     * Newest fix judged since [start], or `null` before the first. Unlike [lastElapsedNanos]
+     * it is never restored from disk, so it cannot belong to an earlier boot.
+     */
+    private var newestJudgedNanos: Long? = null
+
+    /**
+     * Whether [start] resumed a session that was being driven when its process died, so the
+     * stream can reopen on the vehicular tier instead of taking a point a minute until a fix
+     * proves the drive again. Always `false` for a new session.
+     */
+    var resumedMidDrive: Boolean = false
+        private set
     private var outOfOrderRun = 0
     private var turnState = TurnDetector.State()
     private var bursting = false
@@ -280,15 +296,18 @@ internal class FixIngestor(
      *   Only the stream collector passes it — one-shot, backstop and host inserts leave
      *   it `null`, which is the `IngestContext.cadenceTierMs` contract: `null` means
      *   "not a stream fix", never "unknown tier" (SMOOTH-NAV-PLAN Phase 1).
+     * @param late the fix was taken in this process, but too long ago for its age alone to say
+     *   whether it is a held-back batch or a cached replay. Kept if it is newer than every fix
+     *   judged since [start], dropped if not.
      */
-    fun offer(fix: TrackFix, cadenceTierMs: Long? = null) {
+    fun offer(fix: TrackFix, cadenceTierMs: Long? = null, late: Boolean = false) {
         // Before the send, not after, and on the delivering thread rather than the
         // consumer's. This runs inside the location callback — the instant the OS itself
         // woke the CPU to hand the fix over — and the whole point is to hold that window
         // open long enough for [consume] to run on its own dispatcher. Taking the lock
         // from the consumer would be taking it after the race it exists to win.
         onFixDelivered(cadenceTierMs)
-        channel.trySend(Queued(fix, cadenceTierMs))
+        channel.trySend(Queued(fix, cadenceTierMs, late = late))
     }
 
     /**
@@ -388,6 +407,7 @@ internal class FixIngestor(
         // movement latch and velocity would outlive the seed, which resets neither
         // (EC-50a). A session with nothing stored has nothing to resume.
         state = if (past != null) restored else FilterState()
+        resumedMidDrive = wasDriving(past, restored)
         // Seeded from the restored state, NOT zeroed (EC-92b). `ClockGuard.classify`
         // reads `0` as "nothing seen yet" and answers FORWARD unconditionally, so
         // starting at zero hides the one rewind that matters most: the state on disk
@@ -399,6 +419,7 @@ internal class FixIngestor(
         // From `restored`, never from `state`: a new session starts its filter fresh, but
         // the reboot that rewound the clock is just as real for it.
         lastElapsedNanos = restored.lastFixElapsedNanos
+        newestJudgedNanos = null
         odometerBaseMeters = 0.0
         outOfOrderRun = 0
         // Deliberately NOT restored from storage. The heading held here belongs to a leg
@@ -422,6 +443,23 @@ internal class FixIngestor(
         consumerJob = scope.launch {
             for (item in channel) route(item)
         }
+    }
+
+    /**
+     * Two conditions, because one stamp cannot tell a red light from a drive that ended in a
+     * walk. The last stored point has to be recent, and the chip has to have measured vehicle
+     * speed shortly before *that point*, not merely before now.
+     *
+     * Both clocks are checked: after a reboot the monotonic stamps belong to another timeline
+     * and can look recent by coincidence.
+     */
+    private fun wasDriving(last: TrackPoint?, restored: FilterState): Boolean {
+        if (last == null || restored.lastHwVehicularNanos == 0L) return false
+        val sincePointMs = (clock.elapsedRealtimeNanos() - last.elapsedRealtimeNanos) / NANOS_PER_MS
+        if (sincePointMs !in 0..RESUME_DRIVING_WINDOW_MS) return false
+        if (clock.wallTimeMs() - last.timeMs !in 0..RESUME_DRIVING_WINDOW_MS) return false
+        val slowMs = (last.elapsedRealtimeNanos - restored.lastHwVehicularNanos) / NANOS_PER_MS
+        return slowMs <= RESUME_MAX_SLOW_MS
     }
 
     /** Channel is closed and drained *before* teardown, so no point outlives stop() (EC-73). */
@@ -483,6 +521,19 @@ internal class FixIngestor(
     private suspend fun consume(queued: Queued) {
         val fix = queued.fix
         val active = session ?: return // EC-73: a late fix after stop() is simply dropped.
+
+        // Before the clock guard, which would misread this one. It tells a reboot from a
+        // straggler by how far the clock went back, and a backlog that lands behind a forced
+        // one-shot goes back by as long as the phone slept. Past five minutes that reads as a
+        // reboot and wipes a working filter. A late fix is known to be from this boot, so it is
+        // either new or a repeat, and never a reboot.
+        val newest = newestJudgedNanos
+        if (newest == null || fix.elapsedRealtimeNanos > newest) {
+            newestJudgedNanos = fix.elapsedRealtimeNanos
+        } else if (queued.late) {
+            events.emit(TrackerEvent.Diagnostic(Reasons.OUT_OF_ORDER))
+            return
+        }
 
         // Liveness and the raw-fix layer are stamped BEFORE anything can drop this fix.
         // The OS delivered it, so it is evidence the provider is alive whatever we go on
@@ -703,7 +754,11 @@ internal class FixIngestor(
     }
 
     private companion object {
-        const val CHANNEL_CAPACITY = 256
+        /**
+         * Sized for a backlog, not for the live rate: a phone that slept through an hour of
+         * driving hands over every fix it took in one go, and overflow drops the oldest.
+         */
+        const val CHANNEL_CAPACITY = 1_024
 
         /**
          * How long an out-of-band fix waits for older stream fixes — see [offerOutOfBand].
@@ -721,5 +776,11 @@ internal class FixIngestor(
          * batch after it, so an unthrottled report is one diagnostic per fix forever.
          */
         const val DELIVERY_REPORT_THROTTLE_MS = 60_000L
+
+        /** Oldest last point a resume still reads as mid-drive. ColorOS kills cost up to 5 min. */
+        const val RESUME_DRIVING_WINDOW_MS = 10 * 60_000L
+
+        /** Longest time below vehicle speed before that point: a red light, not a parked car. */
+        const val RESUME_MAX_SLOW_MS = 2 * 60_000L
     }
 }

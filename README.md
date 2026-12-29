@@ -151,9 +151,11 @@ or your own `RoadSnapProvider` (see [§15](#15-snap-module--road-matching)).
 
 ### 1.5 Google Play Services
 
-The default provider (`LocationProviderType.FUSED`) needs Google Play Services. For devices
-without it (Huawei, AOSP builds), use `LocationProviderType.GPS_ONLY`, `NETWORK_ONLY` or
-`PASSIVE` — these run on the platform `LocationManager` and need nothing from Google. See
+The default provider (`LocationProviderType.FUSED`) uses Google Play Services. On a device
+without it (Huawei, Fire OS, AOSP builds) the SDK captures from Android's own location
+providers instead and reports a `Diagnostic`; you do not have to change anything. Activity
+recognition and geofence wake-ups are Play Services features and are not available there. Set
+`providerFallback = false` to have `start()` refuse instead. See
 [§5.2](#52-geolocationconfig).
 
 ---
@@ -365,6 +367,7 @@ Builder methods for the whole blocks: `.geolocation()`, `.motion()`, `.service()
 |---|---|---|---|
 | `trackingMode` | `TrackingMode` | `ADAPTIVE` | See below |
 | `providerType` | `LocationProviderType` | `FUSED` | Which hardware produces fixes |
+| `providerFallback` | `Boolean` | `true` | With `FUSED` on a device where Google Play Services is missing, disabled or outdated, capture from `PLATFORM_FUSED`, or `GPS_ONLY` where the device lacks that. `false` makes `start()` return `PLAY_SERVICES_UNAVAILABLE` |
 | `desiredAccuracy` | `DesiredAccuracy` | `HIGH` | Biases the *fused* provider's own source choice. `HIGH`, `BALANCED`, `LOW` |
 | `accuracy` | `AccuracyConfig` | `BALANCED` profile | The accuracy meter — see [§5.6](#56-accuracyconfig) |
 | `distanceFilterM` | `Float` | `0f` | **Must stay 0.** A non-zero OS distance filter generates stationary drift; all thinning is done in software |
@@ -398,6 +401,7 @@ Builder methods for the whole blocks: `.geolocation()`, `.motion()`, `.service()
 | Value | Behaviour |
 |---|---|
 | `FUSED` | Play Services fused provider. Blends GNSS, Wi-Fi, cell and sensors. Best time-to-first-fix. **Default** |
+| `PLATFORM_FUSED` | `LocationManager.FUSED_PROVIDER`, Android's own blend, from Android 12; GNSS below that. Uses Wi-Fi and cell only where the manufacturer supplies a network location service. **Works without Play Services** |
 | `GPS_ONLY` | `LocationManager.GPS_PROVIDER`. Satellite-only — no Wi-Fi teleports, but no fix indoors/tunnels, 30–60 s cold starts, more battery. **Works without Play Services** |
 | `NETWORK_ONLY` | Wi-Fi/cell centroids. Coarse (20–2000 m), cheap. Needs an accuracy ceiling ≥ 50 m — `validate()` rejects a tighter one |
 | `PASSIVE` | Fixes other apps requested, for free. No power cost, no guarantee of any data. Every cadence tier is inert; `navigationMode` is refused |
@@ -574,7 +578,7 @@ val traker = Tracker.getInstance(context)   // @JvmStatic, idempotent, thread-sa
 
 | Method | Signature | Notes |
 |---|---|---|
-| `getCurrentLocation` | `suspend fun getCurrentLocation(): TrackerResult<TrackFix>` | One fresh fix. **Snapshot only** — not accepted, persisted, added to the odometer, or emitted as a tracking location. Errors: `NOT_READY`, `PERMISSION_DENIED`, `LOCATION_DISABLED`, `FIX_TIMEOUT` |
+| `getCurrentLocation` | `suspend fun getCurrentLocation(): TrackerResult<TrackFix>` | One fresh fix, or the last known fix if none arrives in time and that one is at most 2 minutes old (check `timeMs` where the position must be current). **Snapshot only** — not accepted, persisted, added to the odometer, or emitted as a tracking location. Errors: `NOT_READY`, `PERMISSION_DENIED`, `LOCATION_DISABLED`, `FIX_TIMEOUT` |
 | `providerState` | `fun providerState(): StateFlow<ProviderState>` | GPS toggle, permission tier, granularity, fused availability, battery saver. Broadcast-driven, never polled |
 | `permissionTier` | `fun permissionTier(): PermissionTier` | |
 | `permissions` | `fun permissions(): PermissionManager` | The permission ladder as data |
@@ -738,10 +742,10 @@ sealed interface TrackerResult<out T> {
 | `BACKGROUND_PERMISSION_MISSING` | Background location needed for the requested behaviour |
 | `COARSE_ONLY` | Approximate-only access defeats the pipeline's gates |
 | `LOCATION_DISABLED` | GPS and network providers both off |
-| `PLAY_SERVICES_UNAVAILABLE` | Fused provider unavailable — switch to `GPS_ONLY` |
+| `PLAY_SERVICES_UNAVAILABLE` | No Google Play Services, and either `providerFallback = false` or the device has no GPS provider |
 | `FGS_START_REFUSED` | The OS refused the foreground service start. With a session open the SDK posts a tap-to-resume notification (`showRecoveryNotification`) |
 | `NOTIFICATION_HIDDEN` | The foreground notification is not visible |
-| `FIX_TIMEOUT` | No usable fix within `oneShotTimeoutMs` |
+| `FIX_TIMEOUT` | No usable fix within `oneShotTimeoutMs`. `getCurrentLocation()` returns it only when there is also no last known fix from the past 2 minutes |
 | `STORAGE_FULL` | No room to persist |
 | `STORAGE_RESET` | The store had to be reset |
 | `TRACKER_DEAD` | No fix for `deadTrackerMovingMin` / `deadTrackerStationaryMin` |
@@ -1256,11 +1260,17 @@ is a fallback, never an override.
 | `gzipRequestBody` | `Boolean` | `false` | Compress the JSON body. Off by default — there is no negotiation for request-body encoding, so a server that does not expect gzip answers 400 |
 | `allowCleartext` | `Boolean` | `false` | Permit an `http://` URL. Local development only. Loopback hosts (`localhost`, `127.0.0.1`, `::1`, `10.0.2.2`) are already exempt |
 | `timeouts` | `SyncTimeouts` | 5 s / 30 s / 20 s | Applied by the built-in transport; ignored by a custom one |
+| `persistConfig` | `Boolean` | `true` | Keep an **encrypted copy of this config, including `headers`,** on the device so uploads carry on after Android kills the app. Not stored with a custom transport. Call `clearConfiguration()` at sign-out |
+| `onAuthExpired` | `AuthExpiredPolicy` | `STOP_TRACKING_AND_CLEAR` | What a `401` does. `PAUSE_UPLOADS_KEEP_TRACKING` keeps the session and the queued rows |
 
 **Builder**: `.url()`, `.baseUrl()`, `.path()`, `.method()`, `.header(name, value)`,
 `.headers(map)`, `.autoSync()`, `.batchSize()`, `.requiresUnmeteredNetwork()`,
 `.gzipRequestBody()`, `.allowCleartext()`, `.timeouts(SyncTimeouts)`,
-`.timeouts(connectMs, readMs, writeMs)`, `.build()`, `.buildUnchecked()`.
+`.timeouts(connectMs, readMs, writeMs)`, `.persistConfig()`, `.onAuthExpired()`, `.build()`,
+`.buildUnchecked()`.
+
+**Do not call `configure()` before you have a credential.** The server answers `401`, and by
+default that stops tracking and deletes every row that has not been uploaded.
 
 `baseUrl` and `path` are joined with exactly one `/` regardless of which side carries it.
 
@@ -1322,7 +1332,7 @@ lifecycleScope.launch {
 | Status | Behaviour |
 |---|---|
 | **2xx** | Batch accepted and marked synced |
-| **401 Unauthorized** | **Terminal.** Tracking is stopped, the upload queue is cleared, and the config is forgotten. The credentials this session was recorded under are gone; keeping the queue would leak the previous user's positions into the next login |
+| **401 Unauthorized** | Your `CredentialProvider`, if set, is asked for new headers first. Otherwise **terminal**, and by default (`onAuthExpired`) tracking is stopped, the upload queue is cleared, and the config is forgotten. The credentials this session was recorded under are gone; keeping the queue would leak the previous user's positions into the next login |
 | **403 Forbidden** | **Terminal, but non-destructive.** Uploads halt, **rows are kept**, tracking continues. Recovery is calling `configure()` again with a working credential |
 | **Anything else** | Rows stay queued and retry with linear backoff (30 s base) via WorkManager, network-constrained |
 | `Retry-After` header | Honoured — the server's own schedule replaces the SDK's |
@@ -1644,7 +1654,7 @@ inside your APK.
 | `ready()` returns `LICENSE_MISSING` | Release build with no token | Add the `TrackItLicense` manifest meta-data or `.license(...)` in config ([§2](#2-license-token)) |
 | `start()` returns `NOT_READY` | `ready()` not called or it failed | Check the `TrackerResult` from `ready()` |
 | `start()` returns `PERMISSION_DENIED` | No location permission | Walk the ladder in [§4](#4-permissions) |
-| `start()` returns `PLAY_SERVICES_UNAVAILABLE` | No Google Play Services | Set `providerType = GPS_ONLY` |
+| `start()` returns `PLAY_SERVICES_UNAVAILABLE` | No Google Play Services, and `providerFallback = false` or no GPS provider on the device | Leave `providerFallback = true` (the default) |
 | Empty track, no points at all | `NETWORK_ONLY` with a tight accuracy ceiling | `validate()` rejects this — use `AccuracyProfile.RELAXED` or `CUSTOM` ≥ 50 m |
 | Config changes do nothing | `reset = false` with a persisted config | Set `reset = true` (the default) during development |
 | Very few points while stationary | Working as designed — the data-plane heartbeat warms the filter without storing | Set `persistHeartbeat = true` if you want them stored |

@@ -36,6 +36,47 @@ opens it through the shipped `TrackerDatabase.build(context)` and lets Room run 
 and validate the result. It covers every exported version, and a companion case fails if a
 `@Database(version = ...)` bump ever lands without its export committed beside it.
 
+### Blocker fixes
+
+- **Uploads continue after Android kills the app.** The process Android builds afterwards has
+  no `SyncConfig` unless the host configures sync in `Application.onCreate`, so tracking
+  resumed and nothing was uploaded until the app was opened. `configure()` now keeps a copy,
+  sealed with an `AndroidKeyStore` key, and the SDK reads it back in the background worker and
+  when a session resumes. **Behaviour change: the copy includes `headers`, so your credential
+  is now written to disk, encrypted.** Turn it off with `SyncConfig.persistConfig = false`,
+  and call the new `TrackerSync.clearConfiguration()` when a user signs out. Nothing is stored
+  with a custom `SyncTransport`.
+- **A late 401 or 403 no longer tears down a newer configuration.** It applies only to the
+  configuration it was given for. New `TrackerSync.setCredentialProvider()` supplies fresh
+  headers on a 401, and `SyncConfig.onAuthExpired = PAUSE_UPLOADS_KEEP_TRACKING` keeps tracking
+  and the queued rows. The default is unchanged. A 401 for a restored credential only pauses.
+- **Tracking starts on devices without Google Play Services.** `FUSED` falls back to the new
+  `LocationProviderType.PLATFORM_FUSED`, or to GPS, and reports a `Diagnostic`. **Behaviour
+  change:** `start()` no longer returns `PLAY_SERVICES_UNAVAILABLE` there; set
+  `GeolocationConfig.providerFallback = false` to restore that.
+- **Fixes the phone delivers late are kept.** A stream fix more than 60 s old was discarded, so
+  a phone that slept through a drive and then delivered all of it drew a straight line. Fixes
+  taken since capture started are now accepted, in order. The ingest queue holds 1,024 fixes
+  instead of 256, and a late GPS fix is no longer read as clock skew.
+- **A drive interrupted by an OEM kill resumes at the driving cadence.** Capture always came
+  back on `intervalMs` (60 s), and could stay there: speed worked out from distance was ignored
+  for fixes more than 30 s apart, so without GPS speed nothing raised the vehicular tier. A
+  resumed session now opens on `vehicularIntervalMs` when its last point is under 10 minutes
+  old and vehicle speed was measured within 2 minutes before it. Distance between fixes up to
+  5 minutes apart, less both accuracy radii, can also raise the tier. `ADAPTIVE` cadence only;
+  turn detection is unchanged.
+- **WorkManager's initializer removal needs `Configuration.Provider`.** The integration guide
+  said it did not. A host that followed that advice could crash at launch when Android ran a
+  scheduled job. Implement the interface (guide §1.7). Until then the SDK initialises
+  WorkManager itself when `Tracker.getInstance()` is called from `Application.onCreate`, and
+  logs a warning.
+- **A renewed licence works again without reinstalling.** `ready()` refused on the stored
+  `REVOKED` or `EXPIRED` verdict before anything could ask the server again. It now asks first,
+  for up to 5 s, and still refuses when the server cannot be reached.
+- **Road snapping works in release builds.** R8 removed `OsrmSnapProvider`'s only request method
+  from the published AAR. `verifyReleaseObfuscation` now fails if a Retrofit call is missing
+  from `fieldtrack-snap` or `fieldtrack-sync`.
+
 ### Added
 
 - **Battery-saver warning on the tracking notification** (`ServiceConfig.showBatterySaverWarning`,
@@ -92,6 +133,10 @@ and validate the result. It covers every exported version, and a companion case 
   this switch is the remedy, and no platform intent reaches it. Each candidate is resolved
   and checked as exported before it is returned. `fieldtrack-core`'s manifest gains a
   package-scoped `<queries>` block for those apps (not `QUERY_ALL_PACKAGES`).
+  Screens guarded by a permission the app does not hold are skipped, since launching one
+  throws `SecurityException`. Also tries the `com.oplus` names for newer ColorOS, and Phone
+  Master on Tecno, Infinix and itel; those component names are not yet confirmed on a device.
+  See INTEGRATION-GUIDE §4.4. The sample app has an "autostart settings" button on Status.
 
 - **Tap-to-resume notification on `FGS_START_REFUSED`** (`fieldtrack-core`). When the OS
   refuses a background start of the foreground service with a session open, the SDK posts a
@@ -686,6 +731,13 @@ and validate the result. It covers every exported version, and a companion case 
   names the app holding the foreground service with a debug readout.
 
 ### Changed
+
+- **`getCurrentLocation()` falls back to the last known fix.** Indoors or on a GPS cold start it
+  returned `FIX_TIMEOUT` even when the phone had a good fix from moments before. It now returns
+  the last known fix if that is at most 2 minutes old, and `FIX_TIMEOUT` otherwise. **Behaviour
+  change:** an `Ok` result can now be up to 2 minutes old. The fix keeps its
+  original `timeMs`; check it where the position must be current. The `FIX_TIMEOUT` event is
+  still emitted. Recorded tracks are unaffected.
 
 - **Build configuration split into a committed `configuration.properties` and the gitignored
   `local.properties`.** `FIELDTRACK_LICENSE_URL` and `FIELDTRACK_RESPONSE_KEY` are now read

@@ -149,9 +149,15 @@ AES-GCM key held in `AndroidKeyStore`:
   be copied to the user's Google Drive and restored onto a different device. A restored
   ciphertext is inert, and the store reports "nothing saved" — the pre-existing behaviour.
 
-Cleared, and the key destroyed, when the configuration goes away and on a 401/403. The 401
-path `await`s the clear rather than launching it: that credential may belong to a user who is
-signing out.
+Cleared, and the key destroyed, when the configuration goes away: on a 401/403, by
+`clearConfiguration()` (which a host must call at sign-out), and by a `configure()` that is not
+to be stored. Clearing is synchronous. Saving is not, because `configure()` runs on the host's
+main thread and sealing waits on the Keystore; a save still queued when a clear arrives writes
+nothing.
+
+**A 401 for a restored credential only pauses.** The copy is as old as the process that saved
+it, so its expiry is expected and says nothing about the user. Applying the destructive default
+to it would delete the very rows it was restored to upload.
 
 Not persisted, ever:
 
@@ -163,10 +169,17 @@ Not persisted, ever:
 - Anything at all when `persistConfig = false`. The cost is the old behaviour: uploads work
   while the app is alive to configure them, and a cold worker no-ops.
 
-Restore re-validates before adopting, and restores only the config and the built-in transport
-— no trigger registration, no connectivity watcher. Those notice moments *during* a session,
-and a worker process quietly arming a network callback would be a background listener the host
-never asked for.
+Restore re-validates before adopting. There are two callers:
+
+- **`SyncWorker`** restores the config and the built-in transport only. It runs one drain, with
+  no session behind it, and has no use for a connectivity callback.
+- **A session core resumed after a kill.** The sync trigger lived in the dead process, so
+  without this the drive is recorded and nothing asks for an upload. `SyncScheduler` sends a
+  package-private broadcast to `SyncReviveReceiver`, which restores the config *and* registers
+  the trigger and the connectivity watcher, as `configure()` would. Only a resume sends it,
+  never `start()`: a host that starts a session is running and may be about to configure a
+  different user. The log channel is not restored, because an explicit `configureLogs()` is not
+  stored and the default would send logs somewhere the host did not choose.
 
 ### 3.3 Draining (`SyncQueue.drain`)
 
@@ -276,7 +289,21 @@ Requires `ACCESS_NETWORK_STATE`, declared by the AAR and merged into the host ma
 The three-way split is the heart of the module. **A network failure is an expected state,
 not an exception** — transports must never throw; they report which of these it was:
 
+### Which configuration a 401 or 403 applies to
+
+Only the one that was rejected. A login that calls `configure()` while a request with the old
+token is in flight would otherwise have its new configuration torn down by the old token's
+answer. When the rejected config is no longer the one in force, the batch is sent again with
+the current one.
+
+Before a 401 is applied at all, `CredentialProvider` (`setCredentialProvider()`) is asked once
+for new headers, and the batch is retried with them.
+
 ### 401 Unauthorized — tear down
+
+What follows is the default, `AuthExpiredPolicy.STOP_TRACKING_AND_CLEAR`.
+`PAUSE_UPLOADS_KEEP_TRACKING` forgets the config but leaves the session and the rows alone. So
+does a 401 for a configuration restored from disk, whatever the policy says (§3.2b).
 
 The credential this data was recorded under is gone, and the next login may be a different
 user.

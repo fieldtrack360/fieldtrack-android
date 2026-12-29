@@ -47,12 +47,13 @@ internal class IntegrityFeed(private val clock: Clock) {
 
         if (!fix.provider.equals(GPS_PROVIDER, ignoreCase = true)) return
 
-        // fix.timeMs is GNSS UTC; wallTimeMs() is what the device believes. Their gap is
-        // measured at the moment of the comparison, so a fix that sat in a queue does not
-        // read as skew — receivedAtElapsedNanos would be the correction, and the queue in
-        // question is bounded at a few hundred milliseconds.
-        lastSkewMs = fix.timeMs - clock.wallTimeMs()
-        skewObservedAtNanos = clock.elapsedRealtimeNanos()
+        // fix.timeMs is GNSS UTC when the fix was taken; wallTimeMs() is what the device
+        // believes now. The time in between is added back, on the monotonic clock: the OS can
+        // hold a batch for many minutes while the phone sleeps, and that is not skew.
+        val now = clock.elapsedRealtimeNanos()
+        val deliveryAgeMs = (now - fix.elapsedRealtimeNanos) / NANOS_PER_MS
+        lastSkewMs = fix.timeMs + deliveryAgeMs - clock.wallTimeMs()
+        skewObservedAtNanos = now
     }
 
     /** Cleared at session start, so "a mock fix arrived" is a fact about the current session. */

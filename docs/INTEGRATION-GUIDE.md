@@ -190,9 +190,11 @@ one alone.
 
 ### 1.5 Google Play Services
 
-The default provider (`LocationProviderType.FUSED`) needs Google Play Services. For devices
-without it (Huawei, AOSP builds), use `LocationProviderType.GPS_ONLY`, `NETWORK_ONLY` or
-`PASSIVE` — these run on the platform `LocationManager` and need nothing from Google. See
+The default provider (`LocationProviderType.FUSED`) uses Google Play Services. On a device
+without it (Huawei, Fire OS, AOSP builds) the SDK captures from Android's own location
+providers instead and reports a `Diagnostic`; you do not have to change anything. Activity
+recognition and geofence wake-ups are Play Services features and are not available there. Set
+`providerFallback = false` to have `start()` refuse instead. See
 [§5.2](#52-geolocationconfig).
 
 ### 1.6 Toolchain compatibility
@@ -214,8 +216,10 @@ conflict resolution.
 
 ### 1.7 Recommended: take WorkManager off your cold-start path
 
-**Strongly recommended for every host, and it is a manifest block with no Kotlin behind
-it.** Add this inside `<application>` in your app's `AndroidManifest.xml`:
+**Recommended, and it has two halves. Do both or neither.** With only the first, a scheduled
+job can crash your app at launch.
+
+**1.** Add this inside `<application>` in your app's `AndroidManifest.xml`:
 
 ```xml
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
@@ -235,6 +239,16 @@ it.** Add this inside `<application>` in your app's `AndroidManifest.xml`:
 
     </application>
 </manifest>
+```
+
+**2.** Implement `Configuration.Provider` on your `Application`, which needs
+`androidx.work:work-runtime` as a dependency of your app:
+
+```kotlin
+class MyApplication : Application(), Configuration.Provider {
+    override val workManagerConfiguration: Configuration
+        get() = Configuration.Builder().build()
+}
 ```
 
 #### Why
@@ -258,25 +272,27 @@ Context.startForegroundService() did not then call Service.startForeground()
 That crash is thrown by the system on your main looper. The SDK cannot catch it. Every
 millisecond removed from Application attach is budget handed back to the promotion.
 
-#### You do **not** need `Configuration.Provider`
+#### Why the second half is required
 
-Removing that initializer normally forces your `Application` to implement
-`androidx.work.Configuration.Provider`, because `WorkManager.getInstance()` throws once
-nothing has initialised it. With this SDK it does not: the SDK routes every handle through
-its own accessor, which initialises WorkManager with the identical default configuration
-the first time it needs one — off the cold-start path, on whatever thread asked.
+To run a scheduled job while your app is not running, Android starts your process and then
+WorkManager's own `SystemJobService`. That service asks for the WorkManager instance as soon
+as it is created. With the initializer removed and no `Configuration.Provider`, there is none:
 
-#### The one case where you should not do this
+```
+java.lang.IllegalStateException: WorkManager needs to be initialized via a
+ContentProvider#onCreate() or an Application#onCreate().
+```
 
-If **your own app code** calls `WorkManager.getInstance()` — you schedule your own workers —
-then whichever of you touches WorkManager first wins, and your call can throw. In that case
-either leave the block out, or add it *and* implement `Configuration.Provider` on your
-`Application` the way AndroidX documents. Both are safe; the SDK works either way.
+**Earlier versions of this guide said you did not need the interface. That was wrong.** The
+SDK initialises WorkManager for its own calls, but the job service does not go through the
+SDK. If you followed that advice, add the interface. Until you do, the SDK closes the gap
+itself when you call `Tracker.getInstance()` from `Application.onCreate`, and logs a warning
+that names this section; called later than that, it cannot.
 
-This is why the SDK does **not** ship the removal in its own merged manifest: deleting a
-dependency's initializer out from under a host would break hosts that were relying on it.
+If you cannot add the interface, leave the manifest block out. The SDK works either way, and
+it does not remove the initializer for you, because that would break hosts relying on it.
 
-`sample-android/src/main/AndroidManifest.xml` carries the block as a worked reference.
+`sample-android` does both, in its manifest and in `SampleApplication`.
 
 ---
 
@@ -336,8 +352,8 @@ Beyond the offline gate, the SDK asks the licence server whether the token has b
 | | |
 |---|---|
 | **When** | Shortly after every `ready()`, and every 12 hours while installed |
-| **Blocking?** | **No.** `ready()` decides from a cached verdict and returns; the call runs unawaited |
-| **Offline?** | Carries on. Fail-open by design — a server outage never stops a paying customer |
+| **Blocking?** | **No**, unless the stored verdict is `REVOKED` or `EXPIRED`. Then `ready()` asks the server again, for up to 5 s, so a renewed licence works on the next `ready()` |
+| **Offline?** | Carries on. Fail-open by design — a server outage never stops a paying customer. A licence already stopped stays stopped until the server says otherwise |
 | **You see** | `TrackerEvent.LicenseChecked`, `tracker.licenseInfo()`, `tracker.checkLicense()` |
 
 ```kotlin
@@ -460,6 +476,7 @@ val permissions: PermissionManager = tracker.permissions()
 | `backgroundRequest()` | `BackgroundRequest` | Step 2 — what to do next for `FULL` |
 | `shouldStopAsking(attempts: Int)` | `Boolean` | `true` at 3 attempts — stop prompt-looping |
 | `appSettingsIntent()` | `Intent` | Deep link to your app's settings page |
+| `oemBackgroundSettingsIntent()` | `Intent?` | The phone maker's autostart / background screen; `null` when none is known. See [§4.4](#44-oem-autostart) |
 
 `tracker.permissionTier()` is a shortcut for `permissions().tier()`.
 
@@ -504,6 +521,37 @@ launcher.launch(permissions.activityRecognitionPermissions())
 
 `accuracy()` is orthogonal and always surfaced. A 1–3 km error circle defeats every gate in
 the pipeline, so `CONTINUOUS`/`ADAPTIVE` refuse to start on approximate-only access.
+
+### 4.4 OEM autostart
+
+Xiaomi, OPPO, realme, OnePlus, vivo, Huawei, Honor, Tecno, Infinix and others add their own
+switch that decides whether an app may start or run in the background. Android's battery
+exemption does not cover it. While it is off, the ROM may kill tracking with the foreground
+service running, and may block the restart after a kill or a reboot.
+
+No app can turn the switch on, and none can read its state. **The SDK never opens the screen by
+itself; your app must.** Do it during onboarding, before the first session:
+
+```kotlin
+fun openAutostartSettings(activity: Activity) {
+    val permissions = tracker.permissions()
+    val opened = permissions.oemBackgroundSettingsIntent()
+        ?.let { intent -> runCatching { activity.startActivity(intent) }.isSuccess }
+        ?: false
+    if (!opened) activity.startActivity(permissions.appSettingsIntent())
+}
+```
+
+- **Keep the catch.** These are private OEM screens. The SDK skips any that is missing, not
+  exported, or guarded by a permission you lack, but a ROM can still refuse the launch.
+- **Explain first.** Show a dialog that says what to turn on: Autostart, and battery set to
+  *No restrictions* or *Unrestricted*. Menu paths for each brand are in
+  [DEVICE-TRACKING-FAILURE-MATRIX §2](DEVICE-TRACKING-FAILURE-MATRIX.md).
+- **Store that you asked.** You cannot check the result, so keep your own flag, and leave a
+  button in your settings screen.
+
+It reduces kills; it does not rule them out. Pair it with remote wake
+([§12.4](#124-remote-wake--fcm)).
 
 ---
 
@@ -550,6 +598,7 @@ Builder methods for the whole blocks: `.geolocation()`, `.motion()`, `.service()
 |---|---|---|---|
 | `trackingMode` | `TrackingMode` | `ADAPTIVE` | See below. **Can be overridden at `ready()`** on hardware that cannot detect motion — [§12.1](#121-motion-hardware-and-what-it-can-override) |
 | `providerType` | `LocationProviderType` | `FUSED` | Which hardware produces fixes |
+| `providerFallback` | `Boolean` | `true` | With `FUSED` on a device where Google Play Services is missing, disabled or outdated, capture from `PLATFORM_FUSED`, or `GPS_ONLY` where the device lacks that. `false` makes `start()` return `PLAY_SERVICES_UNAVAILABLE` |
 | `desiredAccuracy` | `DesiredAccuracy` | `HIGH` | Biases the *fused* provider's own source choice. `HIGH`, `BALANCED`, `LOW` |
 | `accuracy` | `AccuracyConfig` | `BALANCED` profile | The accuracy meter — see [§5.6](#56-accuracyconfig) |
 | `distanceFilterM` | `Float` | `0f` | **Must stay 0.** A non-zero OS distance filter generates stationary drift; all thinning is done in software |
@@ -611,6 +660,7 @@ opposite. Read `TrackerState.effectiveTrackingMode` for what is actually in forc
 | Value | Behaviour |
 |---|---|
 | `FUSED` | Play Services fused provider. Blends GNSS, Wi-Fi, cell and sensors. Best time-to-first-fix. **Default** |
+| `PLATFORM_FUSED` | `LocationManager.FUSED_PROVIDER`, Android's own blend, from Android 12; GNSS below that. Uses Wi-Fi and cell only where the manufacturer supplies a network location service. **Works without Play Services** |
 | `GPS_ONLY` | `LocationManager.GPS_PROVIDER`. Satellite-only — no Wi-Fi teleports, but no fix indoors/tunnels, 30–60 s cold starts, more battery. **Works without Play Services** |
 | `NETWORK_ONLY` | Wi-Fi/cell centroids. Coarse (20–2000 m), cheap. Needs an accuracy ceiling ≥ 50 m — `validate()` rejects a tighter one |
 | `PASSIVE` | Fixes other apps requested, for free. No power cost, no guarantee of any data. Every cadence tier is inert; `navigationMode` is refused |
@@ -857,7 +907,7 @@ val tracker = Tracker.getInstance(context)   // @JvmStatic, idempotent, thread-s
 
 | Method | Signature | Notes |
 |---|---|---|
-| `getCurrentLocation` | `suspend fun getCurrentLocation(): TrackerResult<TrackFix>` | One fresh fix. **Snapshot only** — not accepted, persisted, added to the odometer, or emitted as a tracking location. Errors: `NOT_READY`, `PERMISSION_DENIED`, `LOCATION_DISABLED`, `FIX_TIMEOUT` |
+| `getCurrentLocation` | `suspend fun getCurrentLocation(): TrackerResult<TrackFix>` | One fresh fix, or the last known fix if none arrives in time and that one is at most 2 minutes old (check `timeMs` where the position must be current). **Snapshot only** — not accepted, persisted, added to the odometer, or emitted as a tracking location. Errors: `NOT_READY`, `PERMISSION_DENIED`, `LOCATION_DISABLED`, `FIX_TIMEOUT` |
 | `providerState` | `fun providerState(): StateFlow<ProviderState>` | GPS toggle, permission tier, granularity, fused availability, battery saver. Broadcast-driven, never polled |
 | `permissionTier` | `fun permissionTier(): PermissionTier` | |
 | `permissions` | `fun permissions(): PermissionManager` | The permission ladder as data |
@@ -1071,10 +1121,10 @@ sealed interface TrackerResult<out T> {
 | `BACKGROUND_PERMISSION_MISSING` | Background location needed for the requested behaviour |
 | `COARSE_ONLY` | Approximate-only access defeats the pipeline's gates |
 | `LOCATION_DISABLED` | GPS and network providers both off |
-| `PLAY_SERVICES_UNAVAILABLE` | Fused provider unavailable — switch to `GPS_ONLY` |
+| `PLAY_SERVICES_UNAVAILABLE` | No Google Play Services, and either `providerFallback = false` or the device has no GPS provider |
 | `FGS_START_REFUSED` | The OS refused the foreground service start. With a session open the SDK posts a tap-to-resume notification (`showRecoveryNotification`) |
 | `NOTIFICATION_HIDDEN` | The foreground notification is not visible |
-| `FIX_TIMEOUT` | No usable fix within `oneShotTimeoutMs` |
+| `FIX_TIMEOUT` | No usable fix within `oneShotTimeoutMs`. `getCurrentLocation()` returns it only when there is also no last known fix from the past 2 minutes |
 | `STORAGE_FULL` | No room to persist |
 | `STORAGE_RESET` | The store had to be reset |
 | `TRACKER_DEAD` | No fix for `deadTrackerMovingMin` / `deadTrackerStationaryMin` |
@@ -1826,6 +1876,8 @@ is a fallback, never an override.
 | `allowCleartext` | `Boolean` | `false` | Permit an `http://` URL. Local development only. Loopback hosts (`localhost`, `127.0.0.1`, `::1`, `10.0.2.2`) are already exempt |
 | `timeouts` | `SyncTimeouts` | 5 s / 30 s / 20 s | Applied by the built-in transport; ignored by a custom one |
 | `includePointSessionId` | `Boolean` | `false` | Stamp every uploaded point with the session that recorded it (`session_id` on each row of `location`). The envelope's `session_id` describes a whole batch, and a backlog drained after a process kill can hold rows from two drives — this is the only field that says which is which. Off by default, so the body stays byte-identical to every previous release. **Set it on any host that records offline** |
+| `persistConfig` | `Boolean` | `true` | Keep an **encrypted copy of this config, including `headers`,** on the device so uploads carry on after Android kills the app. See the note below |
+| `onAuthExpired` | `AuthExpiredPolicy` | `STOP_TRACKING_AND_CLEAR` | What a `401` does. `PAUSE_UPLOADS_KEEP_TRACKING` keeps the session and the queued rows ([§14.4](#144-terminal-failure-semantics)) |
 | `extraParams` | `Map<String, Any>` | empty | Merged into the **top level** of every request body, alongside the `location` array — see [§14.1.1](#1411-extraparams--your-own-body-fields) |
 
 > **`method` accepts `POST`, `PUT` or `PATCH`, and nothing else.** The built-in transport
@@ -1838,23 +1890,35 @@ is a fallback, never an override.
 > `Request.Builder.method(...)`. If you need another one, supply your own `SyncTransport`
 > ([§14.6](#146-custom-transport)) — the interface has no such restriction.
 
-> **The SDK stores nothing about this config, so call `configure()` from
-> `Application.onCreate`.** Your credential never reaches disk — but neither does the rest
-> of the config, and that has a consequence worth planning for: `WorkManager` persists the
-> upload *request*, not your `SyncConfig`, and the process the OS builds to run that request
-> has executed none of your code past `Application.onCreate`. A host that configures only
-> after login, in an Activity, leaves every such process unconfigured — the worker finds
-> nothing, reports done, and the rows wait for the app to be reopened.
+> **`persistConfig` writes your credential to disk, encrypted.** Earlier versions stored
+> nothing. The process Android builds after killing your app has run none of your code past
+> `Application.onCreate`, so an app that configures after login recorded the rest of the drive
+> and uploaded none of it until somebody opened the app.
 >
-> Configure with whatever you have at launch and call `configure()` again when the token
-> arrives. It is safe to call repeatedly: it replaces the config, re-registers the trigger,
-> and clears a 403 halt.
+> The copy is sealed with an AES-GCM key held in `AndroidKeyStore`. The key cannot be
+> extracted and is not part of Android backup, so a copy restored onto another phone is
+> unreadable. The copy is deleted, and the key destroyed, on a `401` or `403`, and when you
+> call `clearConfiguration()`.
+>
+> - **Call `clearConfiguration()` when a user signs out.**
+> - A `configure()` you make always wins over the stored copy.
+> - The stored credential may have expired by the time it is used. A `401` for it only pauses
+>   uploads: it never stops tracking or clears the queue, whatever `onAuthExpired` says. To
+>   refresh it, call `setCredentialProvider()` from `Application.onCreate`.
+> - Nothing is stored when you supply your own `SyncTransport`, which the SDK cannot rebuild.
+>   Call `configure()` with it from `Application.onCreate`.
+> - Set `persistConfig = false` if a credential must not reach disk in any form. Then call
+>   `configure()` from `Application.onCreate`.
+>
+> **Do not call `configure()` before you have a credential.** Earlier versions of this guide
+> suggested it. The server answers `401`, and by default that stops tracking and deletes every
+> row that has not been uploaded.
 
 **Builder**: `.url()`, `.baseUrl()`, `.path()`, `.method()`, `.header(name, value)`,
 `.headers(map)`, `.autoSync()`, `.batchSize()`, `.requiresUnmeteredNetwork()`,
 `.gzipRequestBody()`, `.allowCleartext()`, `.timeouts(SyncTimeouts)`,
 `.timeouts(connectMs, readMs, writeMs)`, `.includePointSessionId()`,
-`.extraParam(name, value)`, `.extraParams(map)`,
+`.extraParam(name, value)`, `.extraParams(map)`, `.persistConfig()`, `.onAuthExpired()`,
 `.build()`, `.buildUnchecked()`.
 
 `baseUrl` and `path` are joined with exactly one `/` regardless of which side carries it.
@@ -1919,6 +1983,8 @@ data class SyncTimeouts(
 | `configure` | `fun configure(config: SyncConfig, transport: SyncTransport? = null)` | Throws `IllegalArgumentException` on an invalid config. Omit `transport` to use the built-in Retrofit-over-OkHttp default |
 | `endpoint` | `val endpoint: String?` | Where uploads go, or `null` if unconfigured — or if a 401 tore it down. Headers are deliberately not exposed |
 | `isConfigured` | `val isConfigured: Boolean` | Derived from `endpoint`. **Do not cache it** — a 401 clears configuration with no involvement from you |
+| `clearConfiguration` | `fun clearConfiguration()` | Forgets the config and deletes the stored copy. **Call it at sign-out.** Tracking and queued rows are untouched |
+| `setCredentialProvider` | `fun setCredentialProvider(provider: CredentialProvider?)` | Asked once for new headers when an upload gets a `401`; the upload is retried with them. Return `null` when there are none |
 | `pendingCount` | `suspend fun pendingCount(): Int` | Rows waiting to upload |
 | `requestSync` | `fun requestSync()` | Enqueues a network-constrained one-shot via WorkManager. Safe to call often. No-op once halted by a 403 |
 | `syncNow` | `suspend fun syncNow(): SyncQueue.Result` | Drains inline in the caller's scope. Prefer `requestSync()` for anything not user-initiated |
@@ -1976,10 +2042,14 @@ that channel on.
 | Status | Behaviour |
 |---|---|
 | **2xx** | Batch accepted and marked synced |
-| **401 Unauthorized** | **Terminal.** Tracking is stopped, the upload queue is cleared, and the config is forgotten. The credentials this session was recorded under are gone; keeping the queue would leak the previous user's positions into the next login |
+| **401 Unauthorized** | Your `CredentialProvider`, if set, is asked for new headers first. Otherwise **terminal**, and by default (`onAuthExpired`) tracking is stopped, the upload queue is cleared, and the config is forgotten. The credentials this session was recorded under are gone; keeping the queue would leak the previous user's positions into the next login |
 | **403 Forbidden** | **Terminal, but non-destructive.** Uploads halt, **rows are kept**, tracking continues. Recovery is calling `configure()` again with a working credential |
 | **Anything else** | Rows stay queued and retry with linear backoff (30 s base) via WorkManager, network-constrained |
 | `Retry-After` header | Honoured — the server's own schedule replaces the SDK's |
+
+Both apply only to the credential that was rejected. If you called `configure()` with a new
+one while the request was in flight, the rejection is ignored and the upload is retried with
+the new one.
 
 Not every `Retry` is a failed exchange. `Retry("already draining")` means another drain holds the
 lock and is doing the work; `Retry("sync not configured")` and `Retry("no transport")` mean there
@@ -2010,12 +2080,12 @@ The prompt half needs `autoSync = true`; with it off you own the schedule and no
 unless you call `syncNow()`. Both halves stop after a 401 or 403.
 
 **The durable half needs a config, and a cold process has none.** WorkManager persists the
-*request*, not your `SyncConfig` — and the process it builds to run that request has executed
-none of your code past `Application.onCreate`. Nothing is read back from disk, so if
-`configure()` has not run in that process the worker finds nothing configured and reports
-done, and the rows stay queued until your app is next opened. **Configure in
-`Application.onCreate`** ([§14.1](#141-syncconfig)), and call `configure()` again later if a
-login changes the credential.
+*request*, not your `SyncConfig`, and the process it builds to run that request has executed
+none of your code past `Application.onCreate`. The stored copy
+(`persistConfig`, [§14.1](#141-syncconfig)) is what it uses. The same copy is what lets
+uploads continue when the SDK resumes a session after a kill. With `persistConfig = false` or
+a custom transport, call `configure()` from `Application.onCreate`, or the rows wait until
+your app is next opened.
 
 #### When a session ends
 
@@ -3704,7 +3774,7 @@ fire and the runtime waiver already applies.
 | `ready()` returns `LICENSE_MISSING` | Release build with no token | Supply the token via `.license(...)` in config ([§2](#2-license-token)) |
 | `start()` returns `NOT_READY` | `ready()` not called or it failed | Check the `TrackerResult` from `ready()` |
 | `start()` returns `PERMISSION_DENIED` | No location permission | Walk the ladder in [§4](#4-permissions) |
-| `start()` returns `PLAY_SERVICES_UNAVAILABLE` | No Google Play Services | Set `providerType = GPS_ONLY` |
+| `start()` returns `PLAY_SERVICES_UNAVAILABLE` | No Google Play Services, and `providerFallback = false` or no GPS provider on the device | Leave `providerFallback = true` (the default) |
 | Empty track, no points at all | `NETWORK_ONLY` with a tight accuracy ceiling | `validate()` rejects this — use `AccuracyProfile.RELAXED` or `CUSTOM` ≥ 50 m |
 | Config changes do nothing | `reset = false` with a persisted config | Set `reset = true` (the default) during development |
 | Very few points while stationary | Working as designed — the data-plane heartbeat warms the filter without storing | Set `persistHeartbeat = true` if you want them stored |
@@ -3720,7 +3790,7 @@ fire and the runtime waiver already applies.
 | Uploads stopped, rows still queued | A 403 halted the queue | Call `sync.configure(...)` again with a working credential |
 | Queue does not drain when the network returns | `autoSync = false`, so only the durable half runs — nothing asks for a drain until the next enqueued work is released | Set `autoSync = true`, or call `syncNow()` from your own connectivity handling |
 | Rows left queued after `stop()` under `autoSync = false` | Fixed — the session-close drain used to fire only when `autoSync` was on, and `stop()` tears down every other path that could notice | Update the SDK. Closing a session now enqueues a drain whenever sync is configured ([§14.4](#when-a-session-ends)) |
-| No background uploads after the OEM kills the app | Your app configures sync after login, so the process WorkManager builds for the worker has no config, and nothing is read back from disk | Call `configure()` in `Application.onCreate` with whatever you have, and again when the token arrives ([§14.1](#141-syncconfig)) |
+| No background uploads after the OEM kills the app | `persistConfig = false`, a custom `SyncTransport`, or a stored credential that has expired | Leave `persistConfig = true`; call `setCredentialProvider()` or `configure()` from `Application.onCreate` ([§14.1](#141-syncconfig)) |
 | Background uploads stopped after adding a custom `SyncTransport` | A worker process runs `Application.onCreate` and nothing else, so your transport is only installed if you install it there | Configure sync, and supply your transport, from `Application.onCreate` so every process has both ([§14.6](#146-custom-transport)) |
 | `NetworkAvailable` arrives but nothing uploads | The drain ran and failed — the event says a drain was *requested*, not that it succeeded | Read the `HttpResponse` that follows for the reason; a `null` `statusCode` means the request never completed |
 | Backlog uploads in a scrambled order | Fixed — the queue is FIFO by insertion, including across a reboot | Update the SDK; older builds ordered on a monotonic clock that restarts at boot |
@@ -3731,7 +3801,8 @@ fire and the runtime waiver already applies.
 | `seq` has gaps | The device buffer is bounded and evicted its oldest entries | Expected, and reported rather than hidden. Raise `bufferCapacity` or shorten `uploadIntervalMinutes` ([§15.7](#157-logrecord-and-its-enums)) |
 | A `data` payload is missing from an entry that is otherwise there | It was not a JSON object or array, so it was dropped rather than sent | Pass valid JSON text to `log()`; the entry itself is always kept ([§15.6](#156-writing-your-own-lines)) |
 | Log volume far higher than expected | `LogType.DECISION` is enabled — roughly 29 000 entries per device per shift | Remove it from `types`, or keep it on one named device while a ticket is open ([§15.12](#1512-what-it-costs-and-what-to-leave-off)) |
-| Tracking stopped and the queue emptied | A 401 tore everything down | Re-authenticate, then `ready()` / `start()` / `configure()` again |
+| Tracking stopped and the queue emptied | A 401 tore everything down | Re-authenticate, then `ready()` / `start()` / `configure()` again. To keep tracking through an expired token, set a `CredentialProvider` or `onAuthExpired = PAUSE_UPLOADS_KEEP_TRACKING` |
+| App crashes at launch with `WorkManager needs to be initialized` | WorkManager's initializer was removed from the manifest without implementing `Configuration.Provider` | Add the interface ([§1.7](#17-recommended-take-workmanager-off-your-cold-start-path)) |
 | The upload-status line vanished mid-session | A 401 or 403 cleared the sync config — the line is only posted while sync is configured | Check `SyncEvent.HttpResponse` for which, then the two rows above ([§14.4](#144-terminal-failure-semantics)) |
 | The upload-status line never appeared | `showSyncStatusInNotification` left off, or `configure()` never called | Turn the flag on **and** configure sync; it is a diagnostic and stays off by default ([§5.5](#55-serviceconfig)) |
 | `{pending}` shown literally on the notification | A typo'd token in `syncNotificationText` | Only `{pending}` and `{age}` are substituted; an unknown token is left as written on purpose |

@@ -18,8 +18,12 @@ import android.os.Build
  * reaches.
  *
  * None of these activities is public API. Each is resolved before it is returned, and
- * one that is missing or not exported is skipped, so an OEM update that moves a screen
- * yields the next candidate or `null` — never an intent that throws. Every package below
+ * one that is missing, not exported, or guarded by a permission this app does not hold is
+ * skipped, so an OEM update that moves a screen yields the next candidate or `null`. The
+ * permission check matters on ColorOS, where some builds guard the startup list with
+ * `OPPO_COMPONENT_SAFE`: it resolves as exported and then throws `SecurityException` on
+ * launch. A ROM can still refuse a launch in its own code, which no resolve can see, so
+ * the public KDoc asks the host to catch. Every package below
  * is also listed under `<queries>` in the manifest, without which API 30+ hides it from
  * the resolve.
  */
@@ -30,11 +34,14 @@ internal object OemBackgroundSettings {
         return candidates(Build.MANUFACTURER)
             .asSequence()
             .map { Intent().setComponent(it).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
-            .firstOrNull { resolvesToExported(pm, it) }
+            .firstOrNull { isLaunchable(context, pm, it) }
     }
 
-    private fun resolvesToExported(pm: PackageManager, intent: Intent): Boolean = runCatching {
-        pm.resolveActivity(intent, PackageManager.MATCH_DEFAULT_ONLY)?.activityInfo?.exported == true
+    private fun isLaunchable(context: Context, pm: PackageManager, intent: Intent): Boolean = runCatching {
+        val activity = pm.resolveActivity(intent, PackageManager.MATCH_DEFAULT_ONLY)?.activityInfo
+        val permission = activity?.permission
+        activity?.exported == true &&
+            (permission == null || context.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED)
     }.getOrDefault(false)
 
     /** Most specific first; OEMs that share a ROM share a list. */
@@ -48,6 +55,7 @@ internal object OemBackgroundSettings {
             "samsung" -> SAMSUNG
             "huawei", "honor" -> HUAWEI
             "asus" -> ASUS
+            "tecno", "infinix", "itel" -> TRANSSION
             else -> emptyList()
         }
 
@@ -57,7 +65,16 @@ internal object OemBackgroundSettings {
         c("com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity"),
     )
 
+    /**
+     * The `com.oplus` entries are the `com.coloros` screens under the namespace newer ROMs
+     * moved to. Their class names are inferred, not confirmed on a device; a wrong one does
+     * not resolve and is skipped. When none resolves the host falls back to the app's own
+     * settings page, which is where ColorOS 12+ shows "Allow auto-launch".
+     */
     private val COLOROS = listOf(
+        c("com.oplus.safecenter", "com.oplus.safecenter.startupapp.view.StartupAppListActivity"),
+        c("com.oplus.safecenter", "com.oplus.safecenter.startupapp.StartupAppListActivity"),
+        c("com.oplus.safecenter", "com.oplus.safecenter.permission.startup.StartupAppListActivity"),
         c("com.coloros.safecenter", "com.coloros.safecenter.permission.startup.StartupAppListActivity"),
         c("com.coloros.safecenter", "com.coloros.safecenter.startupapp.StartupAppListActivity"),
         c("com.oppo.safe", "com.oppo.safe.permission.startup.StartupAppListActivity"),
@@ -86,5 +103,10 @@ internal object OemBackgroundSettings {
 
     private val ASUS = listOf(
         c("com.asus.mobilemanager", "com.asus.mobilemanager.entry.FunctionActivity"),
+    )
+
+    /** Phone Master. From third-party integrations, not confirmed on a device. */
+    private val TRANSSION = listOf(
+        c("com.transsion.phonemaster", "com.cyin.himgr.autostart.AutoStartActivity"),
     )
 }

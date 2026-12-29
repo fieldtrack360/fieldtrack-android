@@ -46,6 +46,8 @@ fun StatusScreen(
     state: TrackerViewModel.UiState,
     onRequestPermissions: () -> Unit,
     onAllowBackground: () -> Unit,
+    /** Opens the phone maker's autostart screen. See MainActivity.openAutostartSettings. */
+    onOpenAutostart: () -> Unit = {},
     /** Raises the system location dialog. See MainActivity.ensureLocationEnabled. */
     onEnableLocation: () -> Unit = {},
     onSyncNow: () -> Unit = {},
@@ -127,6 +129,13 @@ fun StatusScreen(
                         modifier = Modifier.weight(1f),
                     )
                 }
+                // Always enabled: no API reads the toggle's state back, so there is no
+                // "already done" to show.
+                GhostButton(
+                    text = "autostart settings",
+                    onClick = onOpenAutostart,
+                    modifier = Modifier.fillMaxWidth(),
+                )
             }
         }
 

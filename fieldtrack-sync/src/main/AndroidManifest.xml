@@ -12,4 +12,19 @@
       call is one refactor away from a SecurityException.
     -->
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+
+    <application>
+        <!--
+          fieldtrack-core sends this, to this app only, when it resumes a session after
+          Android killed the process: nothing has called TrackerSync.configure() in the new
+          one, so uploads need the saved config back. Not exported; no other app can send it.
+        -->
+        <receiver
+            android:name=".SyncReviveReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.field360.tracker.action.RESUME_SYNC" />
+            </intent-filter>
+        </receiver>
+    </application>
 </manifest>

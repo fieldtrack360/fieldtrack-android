@@ -251,6 +251,12 @@ fun configGroups(): List<ConfigGroup> = listOf(
                 { it.geolocation.providerType },
                 { c, v -> c.copy(geolocation = c.geolocation.copy(providerType = v)) },
             ),
+            bool(
+                "providerFallback",
+                "On a device with no Play Services, run FUSED on Android's own provider",
+                { it.geolocation.providerFallback },
+                { c, v -> c.copy(geolocation = c.geolocation.copy(providerFallback = v)) },
+            ),
             choice<DesiredAccuracy>(
                 "desiredAccuracy",
                 "",

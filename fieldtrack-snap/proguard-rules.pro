@@ -13,6 +13,14 @@
 -keep public class com.field360.traker.snap.OsrmSnapProvider { public protected *; }
 -keep public class com.field360.traker.snap.OsrmSnapProvider$* { public protected *; }
 
+# The Retrofit service. Same rule and same reason as fieldtrack-core's copy: nothing in this
+# module implements `OsrmService`, Retrofit does that at runtime, so R8 concluded that its
+# method could never be called. It removed the method and compiled the call site to
+# `throw null`, and every release build's road snapping failed while debug builds worked.
+-keep,allowobfuscation interface * {
+    @retrofit2.http.* <methods>;
+}
+
 -assumenosideeffects class android.util.Log {
     public static int v(...);
     public static int d(...);

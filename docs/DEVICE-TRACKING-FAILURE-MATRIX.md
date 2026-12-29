@@ -117,8 +117,8 @@ these ROMs those layers are themselves the thing being disabled (PERMISSIONS.md 
 
 | Device / ROM | Android | Scenario → why tracking breaks | SDK signal | Fix — host app | Fix — user / device |
 |---|---|---|---|---|---|
-| **Huawei 2019+ (Mate 30 →), Honor (2020–2021 builds), Amazon Fire, AOSP/custom ROMs without GMS** | all | No Play Services → fused provider, activity recognition and geofencing all absent. Default `providerType = FUSED` refuses to start (EC-19). **KILL** at start | `TrackerResult.Error(PLAY_SERVICES_UNAVAILABLE)` with the remedy in the message | `geolocation.providerType = GPS_ONLY` (outdoor) or `NETWORK_ONLY`; disable `motion.activityRecognition`; stationary wake relies on significant-motion sensor only (§5) | — |
-| All with GMS | all | **Play Services outdated / disabled / updating**: `LocationServices` API unavailable or returns errors transiently. **GAP** at start | `Error(PLAY_SERVICES_UNAVAILABLE)`; geofence `Diagnostic("geofence_unavailable: …")` | Check `GoogleApiAvailability` before `start()`; fall back to `GPS_ONLY` | Update Play Services; re-enable it |
+| **Huawei 2019+ (Mate 30 →), Honor (2020–2021 builds), Amazon Fire, AOSP/custom ROMs without GMS** | all | No Play Services → fused provider, activity recognition and geofencing all absent. With `providerFallback = true` (default) the SDK captures from the platform's own fused provider, or GPS. **DEGRADED**: slower first fix, little indoors. With it off, `start()` refuses (EC-19), **KILL** at start | `Diagnostic` naming the substitute provider; `TrackerResult.Error(PLAY_SERVICES_UNAVAILABLE)` with the fallback off or no GPS provider | Leave `providerFallback` on; disable `motion.activityRecognition`; stationary wake relies on significant-motion sensor only (§5) | — |
+| All with GMS | all | **Play Services outdated / disabled / updating**: `LocationServices` API unavailable or returns errors transiently. Same fallback as the row above | `Diagnostic` naming the substitute provider; geofence `Diagnostic("geofence_unavailable: …")` | None with `providerFallback` on | Update Play Services; re-enable it |
 | All with GMS | all | **Geofence limit**: > 100 registered geofences → registration fails → stationary wake lost (EC-58). **GAP** on resume from parked | `Diagnostic("geofence_unavailable")` | Keep host-registered geofences well under 100 | — |
 | All with GMS | all | Activity-recognition transitions require `ACTIVITY_RECOGNITION` **and** GMS; a wake from AR is also an FGS-start exemption on 12+. Without it, revival relies on alarms/jobs. **GAP** | `Diagnostic("activity_recognition_unavailable")` | Keep `motion.activityRecognition = true` and request the permission | Grant Physical activity |
 | **GrapheneOS** (sandboxed Play), **/e/OS, CalyxOS** (microG) | 12+ | Sandboxed or reimplemented GMS: fused location works via the OS provider or microG, but geofencing and AR may be missing or partial. GrapheneOS also has per-app **Sensors** and **Network** permission toggles — sensors denied = no motion stages. **DEGRADE** | `MOTION_DETECTION_DEGRADED`; `activity_recognition_unavailable`; `geofence_unavailable` | Test `GPS_ONLY` on these ROMs; treat as GMS-less | Grant Sensors permission |
@@ -186,8 +186,9 @@ Found in the 10–15 Sep 2026 review. Device-independent unless stated.
    switch); `SessionInterrupted` on next launch with nothing before it → force stop or OEM kill
    with revival blocked; `Stream stall (MOVING)` `Tracker` lines → the provider stopped serving
    a registered request mid-drive. In that line, `last callback` long ago means the provider
-   went quiet. A recent one with an old `newest fix` means late batches that the 60 s age gate
-   dropped. Try `maxUpdateDelayMs(0)` and the battery-optimisation exemption.
+   went quiet. A recent one with an old `newest fix` means the OS is holding fixes back. They
+   are stored when they arrive, so the track fills in late instead of staying straight. Try
+   `maxUpdateDelayMs(0)` and the battery-optimisation exemption.
 4. **Play Services present?** → §4.
 5. **Integrity / license events** → §6.
 6. **Version** → §7.
@@ -206,5 +207,5 @@ Minimum viable "keep tracking alive" UX, derived from the rows above:
 | Exact heartbeat where policy allows | Declare `SCHEDULE_EXACT_ALARM` in **your** manifest; `ServiceHeartbeat` upgrades at runtime. Check `PermissionManager.canScheduleExactAlarms()`; on API 34+ launch `exactAlarmSettingsIntent()` (null when nothing to ask) |
 | OEM setup screen keyed on `Build.MANUFACTURER` with the §2 menu paths | `PermissionManager.oemBackgroundSettingsIntent()` opens the OEM autostart / background screen (null → `appSettingsIntent()` + the §2 path as text) |
 | Banner on `PowerSaveChange`, `CaptureSuspended`, `Error(TRACKER_DEAD)`, `Error(FGS_START_REFUSED)`, `SessionInterrupted` | `Tracker.events` |
-| Lean `Application.onCreate`; WorkManager initializer removed | INTEGRATION-GUIDE §1.7 |
+| Lean `Application.onCreate`; WorkManager initializer removed **and** `Configuration.Provider` implemented | INTEGRATION-GUIDE §1.7 |
 | Diagnostics shipped by default so the row can be identified after the fact | `SyncConfig.syncLogs = true` (default) |

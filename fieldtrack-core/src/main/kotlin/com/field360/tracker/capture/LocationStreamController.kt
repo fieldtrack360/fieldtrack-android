@@ -95,8 +95,8 @@ internal interface CaptureSwitch {
  * @property newestFixNanos capture stamp (`elapsedRealtimeNanos`) of the newest stream fix
  *   this session; `null` before the first one.
  * @property callbackAgeMs time since the provider last called back with a batch at all.
- *   Recent while [newestFixAgeMs] is old means the provider is delivering late, and the
- *   mapper's 60 s age gate is dropping what arrives. Old means the provider has gone quiet.
+ *   Recent while [newestFixAgeMs] is old means the provider is delivering late. Those fixes
+ *   are kept, but the track lags by that much. Old means the provider has gone quiet.
  */
 internal data class StreamProbe(
     val registered: Boolean,
@@ -169,6 +169,10 @@ internal class LocationStreamController(
     @Volatile
     private var vehicularDwell: Dwell? = null
 
+    /** The previous raw fix this session, for [droveSincePrevious]. */
+    @Volatile
+    private var previousFix: TrackFix? = null
+
     @Volatile
     private var turning: Boolean = false
 
@@ -196,12 +200,16 @@ internal class LocationStreamController(
     private var suspended: Boolean = false
 
     /**
-     * Capture stamp of the newest fix the stream itself delivered. Read before the mapper,
-     * which drops anything older than 60 s: a provider that hands over only stale batches has
-     * stopped tracking, and this has to show that.
+     * Capture stamp of the newest fix the stream itself delivered. A provider that hands over
+     * only stale batches has fallen behind, and this is what shows it. Read before the
+     * mapper, so that a fix the mapper refuses still counts as a delivery.
      */
     @Volatile
     private var newestStreamFixNanos: Long? = null
+
+    /** When this session's capture began in this process. Bounds how late a stream fix may be. */
+    @Volatile
+    private var captureStartNanos: Long = 0L
 
     /** When the provider last called back with any batch, stale or not. */
     @Volatile
@@ -301,11 +309,17 @@ internal class LocationStreamController(
         return true
     }
 
+    /**
+     * @param vehicular open on the vehicular tier. For a session resumed mid-drive after a
+     *   kill — see [FixIngestor.resumedMidDrive]. If the drive is in fact over,
+     *   [lapseVehicularTier] takes the tier away again.
+     */
     fun start(config: TrackerConfig, vehicular: Boolean = false) {
         this.config = config
         this.vehicular = vehicular
         this.vehicularParked = false
         this.vehicularDwell = null
+        this.previousFix = null
         this.turnRequests.clear()
         this.turning = false
         this.parked = false
@@ -313,6 +327,7 @@ internal class LocationStreamController(
         // newest fix as this one's silence.
         this.newestStreamFixNanos = null
         this.lastCallbackNanos = null
+        this.captureStartNanos = clock.elapsedRealtimeNanos()
         // A new session starts unblocked; `CaptureGate.arm` re-evaluates immediately after
         // and re-latches if the device is still in an outage.
         this.suspended = false
@@ -543,14 +558,40 @@ internal class LocationStreamController(
      */
     fun onObservedFix(fix: TrackFix, speedMps: Float) {
         val active = config ?: return
+        val previous = previousFix
+        previousFix = fix
         if (!active.geolocation.adaptiveCadence) return
 
-        val fast = speedMps >= constants.turnBurstMinSpeed
+        val fast = speedMps >= constants.turnBurstMinSpeed || droveSincePrevious(previous, fix)
         if (fast) {
             vehicularParked = false
             setVehicular(true)
         }
         if (vehicular) lapseVehicularTier(active, fix, fast)
+    }
+
+    /**
+     * Whether two fixes too far apart for `TurnDetector` still show a vehicle.
+     *
+     * `TurnDetector` ignores displacement speed past `turnBurstMaxDtSec` (30 s), which is
+     * right for turns: headings that far apart describe unrelated legs. The base tier spaces
+     * fixes 60 s apart, though, so there a fix without Doppler always read as 0 m/s and could
+     * never raise the tier that would have spaced them closer. A 2026-12-22 OPPO log has a
+     * phone revived mid-drive recording one point a minute at 25 km/h for that reason.
+     *
+     * The answer is used for cadence only, never for turns or the gyroscope. It is an average
+     * over the gap, so it can only understate how fast the vehicle went. Both error circles
+     * are taken off the distance first, so that two Wi-Fi centroids disagreeing about a parked
+     * phone do not read as a drive.
+     */
+    private fun droveSincePrevious(previous: TrackFix?, fix: TrackFix): Boolean {
+        if (previous == null) return false
+        val dtSec = (fix.elapsedRealtimeNanos - previous.elapsedRealtimeNanos).toDouble() / NANOS_PER_SECOND
+        if (dtSec <= constants.turnBurstMaxDtSec || dtSec > MAX_DISPLACEMENT_GAP_SEC) return false
+
+        val moved = Haversine.metres(previous.latitude, previous.longitude, fix.latitude, fix.longitude)
+        if (moved / dtSec * MPS_TO_KMPH > constants.speedMaxPhysicalKmph) return false
+        return (moved - previous.accuracy - fix.accuracy) / dtSec >= constants.turnBurstMinSpeed
     }
 
     /**
@@ -692,15 +733,31 @@ internal class LocationStreamController(
             // backstop fixes with a tier they never had (SMOOTH-NAV-PLAN Phase 1).
             val (geolocation, intervalMs) = requestKey(active)
             locationSource.stream(geolocation, vehicular, turning).collect { batch ->
-                lastCallbackNanos = clock.elapsedRealtimeNanos()
+                val now = clock.elapsedRealtimeNanos()
+                lastCallbackNanos = now
                 // Whole batch, ascending. Reading only the last member is the defect
                 // that silently discards 4-6 fixes per Doze window (SOURCE-AUDIT A4).
                 batch.forEach { location ->
                     // Before the mapper, which may drop it. See [newestStreamFixNanos].
                     val stamp = location.elapsedRealtimeNanos
                     if (newestStreamFixNanos.let { it == null || stamp > it }) newestStreamFixNanos = stamp
-                    fixMapper.map(location, active.geolocation.mockLocationPolicy)
-                        ?.let { ingestor.offer(it, cadenceTierMs = intervalMs) }
+
+                    // A sleeping phone gets its fixes late and all at once: Doze, or a ROM that
+                    // freezes the process, holds the batch until something wakes it. Those
+                    // fixes are the drive, taken on time and only handed over late, and
+                    // dropping them at 60 s is what drew a straight line across it. What the
+                    // age limit is for is the *cached* fix a new request is answered with
+                    // (EC-33), and that one is told apart by when it was taken: before this
+                    // capture began, or no newer than a fix already judged, which only the
+                    // ingestor can say.
+                    val late = now - stamp > FixMapper.MAX_DELIVERY_AGE_MS * NANOS_PER_MS
+                    val maxAgeMs = if (late) {
+                        (now - captureStartNanos) / NANOS_PER_MS
+                    } else {
+                        FixMapper.MAX_DELIVERY_AGE_MS
+                    }
+                    fixMapper.map(location, active.geolocation.mockLocationPolicy, maxAgeMs)
+                        ?.let { ingestor.offer(it, cadenceTierMs = intervalMs, late = late) }
                 }
             }
         }
@@ -733,7 +790,13 @@ internal class LocationStreamController(
         /** Shortest dwell that can lapse the vehicular tier — see [lapseVehicularTier]. */
         const val MIN_DWELL_MIN = 1
 
+        /** Longest gap [droveSincePrevious] reads a speed across: past it, the drive may be over. */
+        const val MAX_DISPLACEMENT_GAP_SEC = 300.0
+
+        const val MPS_TO_KMPH = 3.6
+
         const val NANOS_PER_MS = 1_000_000L
+        const val NANOS_PER_SECOND = 1_000_000_000L
         const val NANOS_PER_MINUTE = 60_000_000_000L
     }
 }

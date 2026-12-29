@@ -3,6 +3,7 @@ package com.field360.tracker.di
 import android.annotation.SuppressLint
 import androidx.annotation.VisibleForTesting
 import android.content.Context
+import android.content.Intent
 import com.field360.tracker.Tracker
 import com.field360.tracker.TrackerConfig
 import com.field360.tracker.capture.CaptureGate
@@ -97,6 +98,7 @@ import com.field360.tracker.work.DaoUploadQueueStats
 import com.field360.tracker.work.UploadQueueStats
 import com.field360.tracker.work.SyncScheduler
 import com.field360.tracker.work.Watchdog
+import com.field360.tracker.sdkWarn
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -260,7 +262,18 @@ internal class TrackerGraph private constructor(
 
     /** The door in the other direction: core asking for a drain (G-4). */
     val syncScheduler: SyncScheduler by lazy {
-        SyncScheduler(uploadQueueStats, clock, logger)
+        SyncScheduler(uploadQueueStats, clock, logger, wakeSync = ::wakeSyncModule)
+    }
+
+    /**
+     * Core does not depend on `fieldtrack-sync` and cannot name its classes. The receiver for
+     * this is in that module's manifest and is not exported; without the module, nothing
+     * receives it.
+     */
+    private fun wakeSyncModule() {
+        runCatching {
+            context.sendBroadcast(Intent(ACTION_RESUME_SYNC).setPackage(context.packageName))
+        }.onFailure { sdkWarn { logger.w(TAG, "Could not wake the sync module: ${it.message}") } }
     }
 
     // ── platform seams ──────────────────────────────────────────────────────
@@ -535,6 +548,7 @@ internal class TrackerGraph private constructor(
             lifecycle = captureLifecycle,
             permissions = permissions,
             providerStateMonitor = providerStateMonitor,
+            syncScheduler = syncScheduler,
             events = events,
             logger = logger,
             applyConfig = ::applyConfig,
@@ -567,7 +581,15 @@ internal class TrackerGraph private constructor(
      * Everything downstream is session-scoped anyway.
      */
     private fun applyConfig(config: TrackerConfig) {
-        locationSource.select(config.geolocation.providerType)
+        locationSource.select(config.geolocation)
+        locationSource.substitute()?.let { provider ->
+            events.tryEmit(
+                TrackerEvent.Diagnostic(
+                    "Google Play services is unavailable; capturing with $provider instead of " +
+                        "FUSED. Activity recognition and geofence wake-ups are not available",
+                ),
+            )
+        }
         ingestor.retune(AccuracyTuning.apply(constants, config.geolocation))
     }
 
@@ -623,7 +645,11 @@ internal class TrackerGraph private constructor(
     }
 
     internal companion object {
+        private const val TAG = "TrackerGraph"
         private const val EVENT_BUFFER = 64
+
+        /** Declared by the receiver in `fieldtrack-sync`'s manifest. Change both or neither. */
+        private const val ACTION_RESUME_SYNC = "com.field360.tracker.action.RESUME_SYNC"
 
         @SuppressLint("StaticFieldLeak") // get() stores only context.applicationContext.
         @Volatile

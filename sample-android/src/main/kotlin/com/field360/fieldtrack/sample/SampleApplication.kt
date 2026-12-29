@@ -3,6 +3,7 @@ package com.field360.fieldtrack.sample
 import android.app.Application
 import android.os.Build
 import android.util.Log
+import androidx.work.Configuration
 import com.field360.tracker.AccuracyProfile
 import com.field360.tracker.DesiredAccuracy
 import com.field360.tracker.LocationProviderType
@@ -43,7 +44,15 @@ import java.util.Locale
  * filter state and reports an interrupted session, and both should happen before any
  * UI exists to observe them.
  */
-class SampleApplication : Application() {
+class SampleApplication : Application(), Configuration.Provider {
+
+    /**
+     * Required because the manifest removes `WorkManagerInitializer`. WorkManager asks for
+     * this the first time anything needs it, including when Android starts the process only to
+     * run a scheduled job.
+     */
+    override val workManagerConfiguration: Configuration
+        get() = Configuration.Builder().build()
 
     val tracker: Tracker by lazy { Tracker.getInstance(this) }
 

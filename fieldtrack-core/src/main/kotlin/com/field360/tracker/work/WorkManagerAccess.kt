@@ -1,6 +1,8 @@
 package com.field360.tracker.work
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import androidx.annotation.RestrictTo
 import androidx.work.Configuration
 import androidx.work.WorkManager
@@ -24,26 +26,16 @@ import androidx.work.WorkManager
  * `ForegroundServiceDidNotStartInTimeException`, a fatal crash the SDK cannot catch; see
  * `TrackingService.reportPromotionLatency`.
  *
- * A host can delete that provider from its manifest (INTEGRATION-GUIDE.md §1.7, and
- * `sample-android`'s manifest for the exact block), which moves WorkManager's
- * initialisation off the cold start and onto first use. Doing so normally forces the host's `Application` to implement
- * `Configuration.Provider`, because `WorkManager.getInstance` throws `IllegalStateException`
- * when nothing has initialised it. **This object removes that requirement**: it initialises
- * WorkManager itself, with exactly the configuration `WorkManagerInitializer` would have
- * used, the first time the SDK asks for a handle.
+ * A host can delete that provider from its manifest (INTEGRATION-GUIDE.md §1.7), which moves
+ * WorkManager's initialisation off the cold start and onto first use. **Its `Application`
+ * must then implement `Configuration.Provider`.** `WorkManager.getInstance` throws when
+ * nothing has initialised it, and not every caller is this SDK: to run a scheduled job in a
+ * dead process, Android starts WorkManager's own `SystemJobService`, whose `onCreate` asks
+ * for the instance and lets that exception end the process.
  *
- * Which keeps the SDK's standing promise intact — the host adds no Kotlin, implements no
- * interface and installs no `WorkerFactory` (`Workers.kt`); removing the provider is a
- * manifest-only opt-in, and a host that leaves the provider in place is unaffected because
- * the first branch below simply succeeds.
- *
- * ### What this does NOT cover
- *
- * A host that removes the provider **and calls `WorkManager.getInstance` itself** before
- * the SDK has taken a handle still crashes, exactly as it would without the SDK present.
- * That is why the removal is documented as opt-in rather than shipped in
- * `fieldtrack-core`'s own manifest: an SDK that deletes a dependency's initialiser out
- * from under its hosts breaks the ones that were relying on it.
+ * Earlier versions of the guide said the interface was not needed, because [get] initialises
+ * WorkManager for the SDK's own calls. It does, and the job service does not wait for one.
+ * [initialiseIfAbandoned] is what protects a host that followed that advice.
  */
 @RestrictTo(RestrictTo.Scope.LIBRARY_GROUP)
 public object WorkManagerAccess {
@@ -80,6 +72,28 @@ public object WorkManagerAccess {
         } catch (e: IllegalStateException) {
             initialiseOnce(app)
             WorkManager.getInstance(app)
+        }
+    }
+
+    /**
+     * Initialises WorkManager for a host that removed its initialiser and did not implement
+     * `Configuration.Provider`.
+     *
+     * Posted to the front of the main queue, and the position is the point. Called from
+     * `Application.onCreate`, this runs as soon as that method returns: after the host had
+     * every chance to initialise WorkManager itself, and before Android creates the job
+     * service that would crash without it. Those creations are already queued behind us.
+     *
+     * Does nothing for a host that kept the initialiser or implements the interface.
+     */
+    internal fun initialiseIfAbandoned(context: Context, onInitialised: () -> Unit) {
+        val app = context.applicationContext
+        if (app is Configuration.Provider || WorkManager.isInitialized()) return
+        Handler(Looper.getMainLooper()).postAtFrontOfQueue {
+            if (!WorkManager.isInitialized()) {
+                initialiseOnce(app)
+                if (WorkManager.isInitialized()) onInitialised()
+            }
         }
     }
 

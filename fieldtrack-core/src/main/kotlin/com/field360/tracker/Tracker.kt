@@ -31,6 +31,7 @@ import com.field360.tracker.domain.usecase.GetLicenseInfoUseCase
 import com.field360.tracker.license.LicenseGate
 import com.field360.tracker.license.LicenseState
 import com.field360.tracker.work.LicenseCheckWorker
+import com.field360.tracker.work.WorkManagerAccess
 import com.field360.tracker.domain.repository.DecisionRepository
 import com.field360.tracker.domain.repository.SessionRepository
 import com.field360.tracker.domain.repository.TrackPointRepository
@@ -68,6 +69,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.Flow
 import java.util.TimeZone
@@ -362,8 +364,16 @@ public class Tracker internal constructor(
      * and still rides along on every point.
      */
     /**
-     * The **gate** in `ready()` — cache and the in-process latch only. **No network
-     * happens on this path, and nothing here is ever awaited on a network call.**
+     * The **gate** in `ready()` — cache and the in-process latch only. **A host whose licence
+     * is not known to be stopped never waits on the network here.**
+     *
+     * One that is stopped does, for up to [LICENSE_RECHECK_MS]. The stored verdict is the
+     * last thing the server said, and it cannot be the last word: this refusal returns
+     * before the startup check is launched and before there is a config for the worker or
+     * [checkLicense] to read a token from. A licence renewed on the server would then never be
+     * asked about again, and the app would stay refused until it was reinstalled. Only a
+     * verified answer that is not a stop opens the gate. No answer leaves it shut, so going
+     * offline does not help a revoked install.
      *
      * A fresh check does fire on every `ready()`, but not from here: it is launched
      * unawaited by [launchStartupLicenseCheck] once config is resolved. The separation is
@@ -388,9 +398,26 @@ public class Tracker internal constructor(
 
         if (action !is LicenseAction.Stop) return null
 
-        val message = action.reason ?: "Tracker license is no longer valid"
-        eventSink.tryEmit(TrackerEvent.Error(action.code, message))
-        return TrackerResult.Error(action.code, message)
+        val stop = recheckStoppedLicense(token, action) ?: return null
+        val message = stop.reason ?: "Tracker license is no longer valid"
+        eventSink.tryEmit(TrackerEvent.Error(stop.code, message))
+        return TrackerResult.Error(stop.code, message)
+    }
+
+    /** @return the stop still in force, or `null` once the server has withdrawn it. */
+    private suspend fun recheckStoppedLicense(token: String, stored: LicenseAction.Stop): LicenseAction.Stop? {
+        val fresh = withTimeoutOrNull(LICENSE_RECHECK_MS) {
+            withContext(Dispatchers.IO) {
+                licenseCheckLock.withLock { checkLicenseRevocation(token, forceRefresh = true) }
+            }
+        }
+        // `info` is present only on an answer that passed verification. Everything else also
+        // reports "carry on", which here would mean an unplugged cable reinstates a licence.
+        val info = fresh?.info ?: return stored
+
+        LicenseState.apply(fresh.action)
+        eventSink.tryEmit(TrackerEvent.LicenseChecked(info))
+        return fresh.action as? LicenseAction.Stop ?: LicenseState.current
     }
 
     private fun integrityGate(security: SecurityConfig): TrackerResult.Error? {
@@ -633,6 +660,12 @@ public class Tracker internal constructor(
     /**
      * Requests one fresh location using the configuration supplied to [ready].
      *
+     * When no fresh fix arrives within `geolocation.oneShotTimeoutMs`, this returns the
+     * device's last known fix if it is at most 2 minutes old, and [ErrorCode.FIX_TIMEOUT]
+     * otherwise. Such a fix keeps its original [TrackFix.timeMs]: check it where the position
+     * has to be current, such as an attendance check-in. The timeout is still reported as a
+     * [TrackerEvent.Error] on the event stream.
+     *
      * The returned [TrackFix] is a snapshot only: it is not accepted, persisted, added
      * to odometer distance, or emitted as a tracking location. Call [start] when the
      * location should become part of a session.
@@ -658,6 +691,7 @@ public class Tracker internal constructor(
             feedIngestor = false,
             suppressAfterRepeatedFailures = false,
         )
+            ?: oneShotProvider.lastKnown(active)
             ?: return TrackerResult.Error(
                 ErrorCode.FIX_TIMEOUT,
                 "No usable location fix arrived within ${active.geolocation.oneShotTimeoutMs} ms",
@@ -877,6 +911,9 @@ public class Tracker internal constructor(
     public companion object {
         private const val DEFAULT_DECISION_LIMIT = 200
 
+        /** How long `ready()` waits to ask whether a stopped licence has been renewed. */
+        private const val LICENSE_RECHECK_MS = 5_000L
+
         /**
          * The SDK, for this process.
          *
@@ -888,7 +925,21 @@ public class Tracker internal constructor(
          * disk. The first real work happens in [ready].
          */
         @JvmStatic
-        public fun getInstance(context: Context): Tracker = TrackerGraph.get(context).trackIt
+        public fun getInstance(context: Context): Tracker {
+            val graph = TrackerGraph.get(context)
+            WorkManagerAccess.initialiseIfAbandoned(context) {
+                sdkWarn {
+                    graph.logger.w(
+                        "Tracker",
+                        "WorkManager's initializer was removed and this Application does not " +
+                            "implement androidx.work.Configuration.Provider. The SDK initialised " +
+                            "it, but add the interface: without it a scheduled job can crash the " +
+                            "app at launch (INTEGRATION-GUIDE.md 1.7)",
+                    )
+                }
+            }
+            return graph.trackIt
+        }
 
         /**
          * Remote wake: call from `FirebaseMessagingService.onMessageReceived` when the

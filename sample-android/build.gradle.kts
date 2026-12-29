@@ -206,6 +206,8 @@ dependencies {
     implementation(libs.play.services.location)
 
     implementation(libs.androidx.core.ktx)
+    // For `Configuration.Provider` on SampleApplication; see the manifest.
+    implementation(libs.androidx.work.runtime.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.kotlinx.coroutines.android)
 

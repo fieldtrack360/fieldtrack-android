@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.location.Location
 import android.location.LocationManager
+import android.os.Build
 import android.os.CancellationSignal
 import androidx.core.content.ContextCompat
 import androidx.core.location.LocationListenerCompat
@@ -12,6 +13,7 @@ import androidx.core.location.LocationRequestCompat
 import com.field360.tracker.DesiredAccuracy
 import com.field360.tracker.GeolocationConfig
 import com.field360.tracker.LocationProviderType
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
@@ -19,11 +21,11 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlin.coroutines.resume
 
 /**
- * The `android.location.LocationManager` half of the provider choice: GPS-only,
- * network-only and passive.
+ * The `android.location.LocationManager` half of the provider choice: one instance per
+ * [LocationProviderType] other than `FUSED`.
  *
- * This is the fallback EC-19 said belonged here and that `start()` used to substitute a
- * `PLAY_SERVICES_UNAVAILABLE` error for. It is now also the mechanism behind
+ * This is the fallback EC-19 said belonged here, for a device with no Play Services
+ * ([RoutingLocationSource] decides when). It is also the mechanism behind
  * [LocationProviderType], because "GPS only" is not something the fused provider can be
  * asked for — `PRIORITY_HIGH_ACCURACY` biases it towards GNSS and still returns Wi-Fi
  * centroids whenever they are what it has.
@@ -38,7 +40,7 @@ import kotlin.coroutines.resume
  */
 internal class PlatformLocationSource(
     private val context: Context,
-    private val providerType: () -> LocationProviderType,
+    private val providerType: LocationProviderType,
 ) : LocationSource {
 
     private val manager: LocationManager? by lazy {
@@ -103,7 +105,7 @@ internal class PlatformLocationSource(
         // PASSIVE has nothing to ask: it only ever sees what another app's request produced,
         // so the honest answer is the last such fix, or none.
         val provider = providerName() ?: return null
-        if (providerType() == LocationProviderType.PASSIVE) {
+        if (providerType == LocationProviderType.PASSIVE) {
             return runCatching { lm.getLastKnownLocation(provider) }.getOrNull()
         }
 
@@ -121,7 +123,21 @@ internal class PlatformLocationSource(
         }
     }
 
-    private fun providerName(): String? = when (providerType()) {
+    /** Only the chosen provider's cache: a `GPS_ONLY` host must not be handed a Wi-Fi fix. */
+    @SuppressLint("MissingPermission")
+    override suspend fun lastKnown(config: GeolocationConfig): Location? {
+        val provider = providerName() ?: return null
+        return runCatching { manager?.getLastKnownLocation(provider) }.getOrNull()
+    }
+
+    private fun providerName(): String? = when (providerType) {
+        // Android's own blend exists from API 31. Below it the honest answer is GNSS.
+        LocationProviderType.PLATFORM_FUSED ->
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                LocationManager.FUSED_PROVIDER
+            } else {
+                LocationManager.GPS_PROVIDER
+            }
         LocationProviderType.GPS_ONLY -> LocationManager.GPS_PROVIDER
         LocationProviderType.NETWORK_ONLY -> LocationManager.NETWORK_PROVIDER
         LocationProviderType.PASSIVE -> LocationManager.PASSIVE_PROVIDER
@@ -144,36 +160,49 @@ internal class PlatformLocationSource(
 }
 
 /**
- * Sends each call to the source the host's [LocationProviderType] selected.
+ * Sends each call to the source the host's [LocationProviderType] selected, or to the
+ * nearest one this device can serve.
  *
  * A router rather than a `when` at each call site because [LocationSource.isAvailable] has
  * no config parameter and is read from three places, one of them a broadcast receiver. The
  * selection is therefore held here, set once per session by `StartTrackingUseCase` before
  * anything reads it, and applied uniformly.
+ *
+ * The Play-Services-free fallback ([GeolocationConfig.providerFallback]) lives here for the
+ * same reason. `start()` is not the only thing that asks for a location: the resume after a
+ * process death, the 15-minute backstop, a remote wake and `getCurrentLocation()` all do,
+ * each with the config as the host wrote it.
  */
 internal class RoutingLocationSource(
     private val fused: LocationSource,
-    platformFactory: (() -> LocationProviderType) -> LocationSource,
+    private val platformFactory: (LocationProviderType) -> LocationSource,
 ) : LocationSource {
 
-    @Volatile
-    private var selected: LocationProviderType = LocationProviderType.FUSED
+    private val platform = ConcurrentHashMap<LocationProviderType, LocationSource>()
 
-    private val platform: LocationSource = platformFactory { selected }
+    @Volatile
+    private var selected: GeolocationConfig = GeolocationConfig()
 
     /** Called before [isAvailable] is consulted for a new session. */
-    fun select(type: LocationProviderType) {
-        selected = type
+    fun select(config: GeolocationConfig) {
+        selected = config
     }
+
+    /** What stands in for the selected provider on this device, or `null` if nothing has to. */
+    fun substitute(): LocationProviderType? =
+        providerFor(selected).takeIf { it != selected.providerType }
 
     override fun stream(
         config: GeolocationConfig,
         vehicular: Boolean,
         turning: Boolean,
-    ): Flow<List<Location>> = sourceFor(config.providerType).stream(config, vehicular, turning)
+    ): Flow<List<Location>> = sourceFor(config).stream(config, vehicular, turning)
 
     override suspend fun oneShot(config: GeolocationConfig): Location? =
-        sourceFor(config.providerType).oneShot(config)
+        sourceFor(config).oneShot(config)
+
+    override suspend fun lastKnown(config: GeolocationConfig): Location? =
+        sourceFor(config).lastKnown(config)
 
     override fun isAvailable(): Boolean = sourceFor(selected).isAvailable()
 
@@ -187,11 +216,32 @@ internal class RoutingLocationSource(
     }
 
     /**
-     * Config wins where a config is in hand; [selected] is the fallback for the one call
-     * that has none. The two can only disagree between a host editing its config and the
-     * next `start()`, and preferring the config there is what makes a provider change take
-     * effect on the stream it was meant for.
+     * Config wins where a config is in hand; [selected] is the fallback for the calls that
+     * have none. The two can only disagree between a host editing its config and the next
+     * `start()`, and preferring the config there is what makes a provider change take effect
+     * on the stream it was meant for.
      */
-    private fun sourceFor(type: LocationProviderType): LocationSource =
-        if (type == LocationProviderType.FUSED) fused else platform
+    private fun sourceFor(config: GeolocationConfig): LocationSource =
+        when (val type = providerFor(config)) {
+            LocationProviderType.FUSED -> fused
+            else -> platform(type)
+        }
+
+    /**
+     * `FUSED` stays `FUSED` when nothing can replace it, so the caller reports the provider
+     * the host asked for as missing instead of one it has never heard of.
+     */
+    private fun providerFor(config: GeolocationConfig): LocationProviderType {
+        val asked = config.providerType
+        if (asked != LocationProviderType.FUSED || !config.providerFallback) return asked
+        if (fused.isAvailable()) return asked
+        return FALLBACKS.firstOrNull { platform(it).isAvailable() } ?: asked
+    }
+
+    private fun platform(type: LocationProviderType): LocationSource =
+        platform.getOrPut(type) { platformFactory(type) }
+
+    private companion object {
+        val FALLBACKS = listOf(LocationProviderType.PLATFORM_FUSED, LocationProviderType.GPS_ONLY)
+    }
 }

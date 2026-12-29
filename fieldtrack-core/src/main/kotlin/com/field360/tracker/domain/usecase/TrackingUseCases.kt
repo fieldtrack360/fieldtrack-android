@@ -145,14 +145,17 @@ public class StartTrackingUseCase internal constructor(
         }
 
         if (!locationSource.isAvailable()) {
-            // EC-19: no Play Services (Huawei, AOSP). A host on such a device now has a
-            // real remedy — `LocationProviderType.GPS_ONLY` and friends run on the platform
-            // LocationManager and need no Play Services at all — so the message names it
-            // rather than reporting a dead end.
+            // EC-19: no Play Services (Huawei, AOSP). The router has already looked for a
+            // platform provider to run on, so getting here means the host turned that off or
+            // the device has none. The message says which, because the remedies differ.
             val message = when (config.geolocation.providerType) {
-                LocationProviderType.FUSED ->
-                    "Fused provider unavailable; set geolocation.providerType to GPS_ONLY " +
-                        "or NETWORK_ONLY to track without Play Services"
+                LocationProviderType.FUSED -> if (config.geolocation.providerFallback) {
+                    "Google Play services is unavailable and this device has no GPS provider " +
+                        "to fall back to"
+                } else {
+                    "Google Play services is unavailable; turn on geolocation.providerFallback, " +
+                        "or set providerType to one that does not need it"
+                }
 
                 else ->
                     "${config.geolocation.providerType} provider is not present on this device"

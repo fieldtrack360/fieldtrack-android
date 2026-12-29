@@ -28,6 +28,13 @@ import kotlinx.coroutines.tasks.await
 internal interface LocationSource {
     fun stream(config: GeolocationConfig, vehicular: Boolean, turning: Boolean = false): Flow<List<Location>>
     suspend fun oneShot(config: GeolocationConfig): Location?
+
+    /**
+     * The newest fix the provider already holds, without asking for a new one. It can be any
+     * age: the caller has to check. Default `null`: nothing is cached.
+     */
+    suspend fun lastKnown(config: GeolocationConfig): Location? = null
+
     fun isAvailable(): Boolean
 
     /**
@@ -246,4 +253,8 @@ internal class FusedLocationSource(
     override suspend fun oneShot(config: GeolocationConfig): Location? =
         runCatching { client.getCurrentLocation(LocationRequests.oneShot(config), null).await() }
             .getOrNull()
+
+    @SuppressLint("MissingPermission")
+    override suspend fun lastKnown(config: GeolocationConfig): Location? =
+        runCatching { client.lastLocation.await() }.getOrNull()
 }

@@ -98,6 +98,7 @@ class MainActivity : ComponentActivity() {
                         requestBackgroundLocation()
                     },
                     onOpenSettings = { startActivity(trackerSettingsIntent()) },
+                    onOpenAutostart = ::openAutostartSettings,
                     onEnsureLocation = ::ensureLocationEnabled,
                     onShareLog = ::shareLog,
                 )
@@ -183,6 +184,28 @@ class MainActivity : ComponentActivity() {
     }
 
     /**
+     * Opens the phone maker's autostart screen, or this app's settings page where the SDK
+     * knows of none (stock Android) or the ROM refuses the launch.
+     *
+     * The catch is not optional: these are private OEM activities, and one that resolves
+     * can still throw `SecurityException` when started.
+     */
+    private fun openAutostartSettings() {
+        val permissions = (application as SampleApplication).tracker.permissions()
+        val opened = permissions.oemBackgroundSettingsIntent()
+            ?.let { intent -> runCatching { startActivity(intent) }.isSuccess }
+            ?: false
+        if (!opened) startActivity(permissions.appSettingsIntent())
+
+        val hint = if (opened) {
+            "Turn ON autostart / background activity for this app"
+        } else {
+            "Allow auto-launch if listed, and set Battery to Unrestricted"
+        }
+        Toast.makeText(this, hint, Toast.LENGTH_LONG).show()
+    }
+
+    /**
      * Hands the capture file out as a content:// URI. `adb pull` works too, but a field
      * tester with no laptop needs a way to get the file off the phone.
      */
@@ -256,6 +279,7 @@ private fun SampleApp(
     onRequestForeground: ((Map<String, Boolean>) -> Unit) -> Unit,
     onRequestBackground: (() -> Unit) -> Unit,
     onOpenSettings: () -> Unit,
+    onOpenAutostart: () -> Unit,
     /** Raises the system location dialog if needed, then runs the block. */
     onEnsureLocation: (() -> Unit) -> Unit,
     onShareLog: (String) -> Unit,
@@ -442,6 +466,7 @@ private fun SampleApp(
                         onRequestForeground { viewModel.showBackgroundRationale() }
                     },
                     onAllowBackground = viewModel::showBackgroundRationale,
+                    onOpenAutostart = onOpenAutostart,
                     onSyncNow = { viewModel.syncNow() },
                     onShareLog = { onShareLog(state.logPath) },
                     onClearLog = viewModel::clearLog,

@@ -255,6 +255,10 @@ public data class TrackerConfig(
         public fun provider(value: LocationProviderType): Builder =
             apply { geolocation = geolocation.copy(providerType = value) }
 
+        /** Track without Google Play services. See [GeolocationConfig.providerFallback]. */
+        public fun providerFallback(value: Boolean): Builder =
+            apply { geolocation = geolocation.copy(providerFallback = value) }
+
         public fun desiredAccuracy(value: DesiredAccuracy): Builder =
             apply { geolocation = geolocation.copy(desiredAccuracy = value) }
 
@@ -668,6 +672,20 @@ public data class GeolocationConfig(
      * the sources it has, and cannot exclude any of them. This picks the hardware.
      */
     val providerType: LocationProviderType = LocationProviderType.FUSED,
+    /**
+     * What to do when [providerType] is [LocationProviderType.FUSED] and Google Play services
+     * is missing, disabled or too old.
+     *
+     * **On by default:** capture runs on Android's own [LocationProviderType.PLATFORM_FUSED],
+     * or on [LocationProviderType.GPS_ONLY] where the device does not have that, and a
+     * `Diagnostic` says so. This is what makes Huawei, Fire OS and other Google-free phones
+     * work. Activity recognition and geofence wake-ups need Google Play services and stay
+     * unavailable there. The device is checked each time a request is made, so a phone that
+     * is only updating Play services returns to [LocationProviderType.FUSED].
+     *
+     * `false` makes `start()` return `PLAY_SERVICES_UNAVAILABLE` instead.
+     */
+    val providerFallback: Boolean = true,
     val desiredAccuracy: DesiredAccuracy = DesiredAccuracy.HIGH,
     /** The accuracy meter — how good a fix must be before it is stored. See [AccuracyConfig]. */
     val accuracy: AccuracyConfig = AccuracyConfig(),
@@ -1256,18 +1274,27 @@ public enum class WakeLockPolicy {
  *
  * [FUSED] is the default and the right answer for almost every host: Play Services blends
  * GNSS, Wi-Fi, cell and the device's own sensors, and gets a first fix indoors where a
- * bare GNSS request gets nothing for minutes. The other three exist because "fused" is
+ * bare GNSS request gets nothing for minutes. The others exist because "fused" is
  * a black box, and some hosts have a reason to open it — a survey app that must never
  * record a Wi-Fi centroid, a low-power app that wants only what other apps already paid
  * for, or a device with no Play Services at all.
  *
- * The three non-fused values go through `android.location.LocationManager` and therefore
- * **work with no Play Services installed** — which is the Huawei/AOSP case that used to
- * return `PLAY_SERVICES_UNAVAILABLE` from `start()` with nothing the host could do (EC-19).
+ * Every value but [FUSED] goes through `android.location.LocationManager` and therefore
+ * **works with no Play Services installed**. On such a device [FUSED] falls back to one of
+ * them by itself; see [GeolocationConfig.providerFallback] (EC-19).
  */
 public enum class LocationProviderType {
     /** Play Services fused provider. Blends every source; best time-to-first-fix. */
     FUSED,
+
+    /**
+     * `LocationManager.FUSED_PROVIDER` — Android's own blend, without Play Services.
+     *
+     * Exists from Android 12 (API 31); below that this value uses GNSS. It combines GNSS
+     * with Wi-Fi and cell where the manufacturer supplies a network location service, and is
+     * GNSS alone where not.
+     */
+    PLATFORM_FUSED,
 
     /**
      * `LocationManager.GPS_PROVIDER` — GNSS only.

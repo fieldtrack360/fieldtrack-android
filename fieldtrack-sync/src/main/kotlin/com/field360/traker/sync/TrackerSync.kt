@@ -24,14 +24,17 @@ import com.field360.traker.sync.internal.LoggingSyncTransport
 import com.field360.traker.sync.internal.MAX_PARAM_DEPTH
 import com.field360.traker.sync.internal.NetworkMonitor
 import com.field360.traker.sync.internal.NoOpTransport
+import com.field360.traker.sync.internal.SyncConfigStore
 import com.field360.traker.sync.internal.SyncService
 import com.field360.traker.sync.data.db.LogDao
 import com.field360.traker.sync.data.db.LogDatabase
+import com.field360.traker.sync.internal.endSessionAndClearQueue
 import com.field360.traker.sync.internal.jsonParamOrNull
 import com.field360.traker.sync.internal.newLogRecorder
 import com.field360.traker.sync.internal.newLogSyncQueue
 import java.net.URI
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -115,6 +118,25 @@ public data class SyncConfig(
      * overwriting it on the next `configure()`. Set this to `false` to send no logs at all.
      */
     val syncLogs: Boolean = true,
+    /**
+     * Keep an encrypted copy of this config on the device, so uploads carry on after Android
+     * kills the app.
+     *
+     * **On by default, and it includes [headers], so your credential is written to disk.**
+     * It is sealed with an `AndroidKeyStore` key that never leaves the device and is not
+     * backed up. Without it, a process that Android restarts by itself records positions but
+     * uploads none until the app is opened, because only the host can call `configure()`.
+     *
+     * A live `configure()` always replaces the saved copy. The copy is deleted on a `401` or
+     * `403` and by [TrackerSync.clearConfiguration], **which you should call when a user
+     * signs out**. Set this to `false` if a credential must not reach disk in any form.
+     *
+     * Ignored with a custom [SyncTransport]: that is host code, it cannot be saved, and the
+     * built-in client is not a substitute for it.
+     */
+    val persistConfig: Boolean = true,
+    /** What a `401` does to tracking and the unsent queue. See [AuthExpiredPolicy]. */
+    val onAuthExpired: AuthExpiredPolicy = AuthExpiredPolicy.STOP_TRACKING_AND_CLEAR,
 ) {
 
     /**
@@ -274,6 +296,8 @@ public data class SyncConfig(
         private val extraParams = LinkedHashMap<String, Any>()
         private var includePointSessionId: Boolean = false
         private var syncLogs: Boolean = true
+        private var persistConfig: Boolean = true
+        private var onAuthExpired: AuthExpiredPolicy = AuthExpiredPolicy.STOP_TRACKING_AND_CLEAR
 
         /** The whole endpoint. Overrides [baseUrl] and [path] when both are set. */
         public fun url(url: String): Builder = apply { this.url = url }
@@ -338,6 +362,14 @@ public data class SyncConfig(
         public fun syncLogs(enabled: Boolean): Builder =
             apply { syncLogs = enabled }
 
+        /** Save an encrypted copy for a restarted process. See [SyncConfig.persistConfig]. */
+        public fun persistConfig(enabled: Boolean): Builder =
+            apply { persistConfig = enabled }
+
+        /** What a `401` does to tracking. See [SyncConfig.onAuthExpired]. */
+        public fun onAuthExpired(policy: AuthExpiredPolicy): Builder =
+            apply { onAuthExpired = policy }
+
         /**
          * @throws IllegalArgumentException if [SyncConfig.validate] reports anything.
          *
@@ -372,6 +404,8 @@ public data class SyncConfig(
             extraParams = extraParams.toMap(),
             includePointSessionId = includePointSessionId,
             syncLogs = syncLogs,
+            persistConfig = persistConfig,
+            onAuthExpired = onAuthExpired,
         )
 
         private fun join(base: String?, path: String?): String {
@@ -418,6 +452,7 @@ public class TrackerSync internal constructor(
     private val artifacts: TrackerArtifacts,
     private val eventSink: MutableSharedFlow<SyncEvent>,
     private val logEventSink: MutableSharedFlow<SyncEvent>,
+    private val configStore: SyncConfigStore,
 ) {
 
     /**
@@ -429,11 +464,35 @@ public class TrackerSync internal constructor(
      */
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+    /**
+     * Guards every change to the upload configuration. Three threads change it: the host's
+     * in [configure], an uploader's after a 401/403, and a restarted process's in
+     * [restoreSavedConfig]. Reads stay lock-free.
+     */
+    private val configLock = Any()
+
     @Volatile
     private var config: SyncConfig? = null
 
     @Volatile
     private var transport: SyncTransport? = null
+
+    /** True while [config] came from the saved copy instead of the host. */
+    @Volatile
+    private var configRestored: Boolean = false
+
+    /** Whether [arm] has run for [config]. Guarded by [configLock]. */
+    private var armed: Boolean = false
+
+    /** Whether [config] may be saved: `persistConfig`, and the built-in transport. */
+    private var saveable: Boolean = false
+
+    /** Counts configuration changes, so a slow restore can tell that it lost a race. */
+    @Volatile
+    private var configEpoch: Int = 0
+
+    @Volatile
+    private var credentialProvider: CredentialProvider? = null
 
     /**
      * Whether the server has told us to stop, and why. Set by a 403, cleared by the next
@@ -531,18 +590,38 @@ public class TrackerSync internal constructor(
         val errors = resolved.validate()
         require(errors.isEmpty()) { "Invalid SyncConfig: ${errors.joinToString("; ")}" }
 
-        this.config = resolved
-        this.transport = transport ?: defaultTransport()
-        this.haltedReason = null
+        val chosen = transport ?: defaultTransport()
+        synchronized(configLock) {
+            this.config = resolved
+            this.transport = chosen
+            this.haltedReason = null
+            configRestored = false
+            configEpoch++
+            saveable = resolved.persistConfig && transport == null
+            if (saveable) configStore.save(resolved) else configStore.clear()
+            arm(resolved)
+        }
         if (resolved.url != config.url) {
             sdkLog { logger.d(TAG, "Resolved upload endpoint against TrackerConfig.baseUrl") }
         }
+        if (resolved.persistConfig && transport != null) {
+            sdkLog {
+                logger.d(TAG, "Sync config not saved: a custom SyncTransport cannot be restored")
+            }
+        }
+
+        applyDefaultLogSync(resolved)
+    }
+
+    /** Starts what `autoSync` promises. Called with [configLock] held. */
+    private fun arm(resolved: SyncConfig) {
+        armed = true
 
         // What makes autoSync mean anything. Core drives the trigger — on an accepted
         // point, and from its supervision loops when rows are queued or the last upload
         // has gone stale — because those are the moments it can see and this module
         // cannot. With autoSync off nothing is registered and the host owns the schedule.
-        artifacts.registerSyncTrigger(if (config.autoSync) SyncTrigger(::requestSync) else null)
+        artifacts.registerSyncTrigger(if (resolved.autoSync) SyncTrigger(::requestSync) else null)
 
         // Connectivity is the fourth moment, and the one none of the above can see: a
         // device that has been offline stores points and requests drains that fail, and
@@ -559,8 +638,77 @@ public class TrackerSync internal constructor(
                 networkMonitor.drainIfQueued()
             }
         }
+    }
 
-        applyDefaultLogSync(resolved)
+    /**
+     * Forgets the upload configuration, including the encrypted copy on disk.
+     *
+     * **Call this when a user signs out.** Uploads stop, the saved credential is deleted, and
+     * the log channel stops if it was following this endpoint. Tracking and the unsent rows
+     * are untouched: call `Tracker.stop()` as well to end the session. Rows still queued go
+     * out under whatever is configured next.
+     */
+    public fun clearConfiguration() {
+        synchronized(configLock) { dropConfig(reason = null) }
+        if (logsAutoConfigured) disableLogSync()
+    }
+
+    /**
+     * Installs the host's credential refresh, or removes it with `null`. See
+     * [CredentialProvider]. Kept across [configure] calls.
+     */
+    public fun setCredentialProvider(provider: CredentialProvider?) {
+        credentialProvider = provider
+    }
+
+    /**
+     * Adopts the saved config in a process the host has not configured
+     * (SYNC-MODULE.md §3.2b). Only ever fills a vacuum: a config the host set, before or
+     * during this call, wins.
+     *
+     * @return whether an upload configuration is now in force.
+     */
+    internal fun restoreSavedConfig(): Boolean {
+        if (config != null) return true
+        val epoch = configEpoch
+        // Outside the lock: this waits on the Keystore, and configure() on the host's main
+        // thread must not wait with it.
+        val saved = configStore.restore() ?: return config != null
+        val usable = saved.validate().isEmpty()
+        val builtIn = if (usable) defaultTransport() else null
+
+        synchronized(configLock) {
+            if (config != null) return true
+            if (epoch != configEpoch) return false
+            if (builtIn == null) {
+                sdkWarn { logger.w(TAG, "The saved sync config is no longer valid; discarding it") }
+                configStore.clear()
+                return false
+            }
+            config = saved
+            transport = builtIn
+            configRestored = true
+            saveable = true
+            armed = false
+        }
+        sdkWarn { logger.w(TAG, "Sync config restored after a process restart; uploads can continue") }
+        return true
+    }
+
+    /**
+     * Core resumed a session by itself, so nothing here is configured. Restores the saved
+     * config and starts what [configure] would have started, except the log channel: a host
+     * may have pointed that somewhere else, and that choice is not saved.
+     *
+     * [SyncWorker] uses [restoreSavedConfig] alone. It runs one drain with no session behind
+     * it, and has no use for a connectivity callback.
+     */
+    internal fun resumeFromSavedConfig() {
+        if (!restoreSavedConfig()) return
+        synchronized(configLock) {
+            val active = config ?: return
+            if (!armed) arm(active)
+        }
     }
 
     /**
@@ -910,23 +1058,66 @@ public class TrackerSync internal constructor(
      * with it. Prefer [requestSync] for anything not user-initiated.
      */
     public suspend fun syncNow(): SyncQueue.Result {
-        val activeConfig = config
-            ?: return SyncQueue.Result.Retry(SyncQueue.REASON_NOT_CONFIGURED)
-        val activeTransport = transport
-            ?: return SyncQueue.Result.Retry(SyncQueue.REASON_NO_TRANSPORT)
-        // Answer from memory rather than spending a request to be told the same thing.
-        if (haltedReason != null) return SyncQueue.Result.Forbidden
+        var refreshAsked = false
+        repeat(MAX_CREDENTIALS_PER_SYNC) {
+            val activeConfig = config
+                ?: return SyncQueue.Result.Retry(SyncQueue.REASON_NOT_CONFIGURED)
+            val activeTransport = transport
+                ?: return SyncQueue.Result.Retry(SyncQueue.REASON_NO_TRANSPORT)
+            // Answer from memory rather than spending a request to be told the same thing.
+            if (haltedReason != null) return SyncQueue.Result.Forbidden
 
-        val result = queue.drain(
-            activeConfig,
-            logged(activeTransport, LoggingSyncTransport.CHANNEL_POINTS),
-        )
-        when (result) {
-            SyncQueue.Result.AuthExpired -> tearDown()
-            SyncQueue.Result.Forbidden -> halt()
-            else -> Unit
+            val result = queue.drain(
+                activeConfig,
+                logged(activeTransport, LoggingSyncTransport.CHANNEL_POINTS),
+            )
+
+            // A rejection is a verdict on the credential the request carried. The host may
+            // have replaced it while the request was in flight, and the new one has not been
+            // tried, so each branch applies only to the config that was rejected. When that
+            // is no longer the config in force, go round again with the one that is.
+            val settled = when (result) {
+                SyncQueue.Result.AuthExpired -> {
+                    if (!refreshAsked) {
+                        refreshAsked = true
+                        refreshCredential(activeConfig)
+                    }
+                    onAuthExpired(activeConfig)
+                }
+                SyncQueue.Result.Forbidden -> halt(activeConfig)
+                else -> true
+            }
+            if (settled) return result
+            sdkWarn { logger.w(TAG, "Upload rejected, but the credential has been replaced; retrying") }
         }
-        return result
+        return SyncQueue.Result.Retry(SyncQueue.REASON_CREDENTIAL_REPLACED)
+    }
+
+    /** Asks the host for new headers and, if it has any, puts them in force. */
+    private suspend fun refreshCredential(rejected: SyncConfig) {
+        val provider = credentialProvider ?: return
+        if (config !== rejected) return
+
+        val headers = try {
+            provider.refreshHeaders()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Throwable) {
+            sdkWarn { logger.w(TAG, "The host's credential refresh failed: ${failure.message}") }
+            null
+        }
+        if (headers == null || headers == rejected.headers) return
+
+        val renewed = rejected.copy(headers = headers.toMap())
+        synchronized(configLock) {
+            if (config !== rejected) return
+            config = renewed
+            configRestored = false
+            configEpoch++
+            if (saveable) configStore.save(renewed)
+        }
+        // The derived log channel uses these headers too.
+        if (logsAutoConfigured) applyDefaultLogSync(renewed)
     }
 
     /**
@@ -952,23 +1143,42 @@ public class TrackerSync internal constructor(
     /**
      * 403 handling: stop uploading, keep everything.
      *
-     * Deliberately not [tearDown]. A 401 means the credential this data was recorded under
+     * Deliberately not [onAuthExpired]. A 401 means the credential this data was recorded under
      * is gone and the next login may be a different user, which is what justifies clearing
      * the queue. A 403 means *this* credential may not write *this* resource — a scope, a
      * rotated key, a server-side permission bug — and it is the same user's data either
      * way. Destroying it to fix a permissions mistake is the more expensive of the two
      * errors, so tracking continues, the rows stay queued, and the retry loop stops.
+     *
+     * @return false, having done nothing, when [rejected] is no longer the config in force.
      */
-    private fun halt() {
-        haltedReason = "403 — credential rejected by the server"
+    private fun halt(rejected: SyncConfig): Boolean {
+        synchronized(configLock) {
+            if (config !== rejected) return false
+            dropConfig(reason = "403 — credential rejected by the server")
+        }
         sdkWarn { logger.w(TAG, "Uploads halted after a 403; rows kept. Re-configure to resume") }
+        return true
+    }
+
+    /**
+     * Forgets the upload configuration and stops everything that would use it. Called with
+     * [configLock] held.
+     *
+     * Core must stop nudging, or every accepted point re-enters a loop that has already been
+     * told to stop, and so must connectivity, which is the same loop by a different door. The
+     * saved copy goes too, or the next process would present the same credential again.
+     */
+    private fun dropConfig(reason: String?) {
+        haltedReason = reason
         config = null
         transport = null
-        // Core must stop nudging too, or every accepted point re-enters a loop that has
-        // already been told to stop.
+        configRestored = false
+        saveable = false
+        armed = false
+        configEpoch++
+        configStore.clear()
         artifacts.registerSyncTrigger(null)
-        // And so must connectivity. A halted uploader that still drains on every
-        // reconnection is the same retry loop by a different door.
         networkMonitor.stop()
     }
 
@@ -987,21 +1197,37 @@ public class TrackerSync internal constructor(
     }
 
     /**
-     * 401 handling: stop tracking, clear the queue, forget the config.
+     * 401 handling: forget the config, then apply [SyncConfig.onAuthExpired].
      *
-     * Deliberately drastic. A 401 means the credentials this session was recorded under
-     * are gone, so continuing to capture would pile up rows that can never be uploaded,
-     * and keeping the queue would leak the previous user's positions into the next login
-     * (spec §3.3).
+     * The default is deliberately drastic. A 401 means the credentials this session was
+     * recorded under are gone, so continuing to capture would pile up rows that can never be
+     * uploaded, and keeping the queue would leak the previous user's positions into the next
+     * login (spec §3.3).
+     *
+     * None of that holds for a credential restored from disk. Nobody presented it in this
+     * process: it is however old the killed process left it, and a short-lived token will
+     * routinely have expired. So that case only pauses, whatever the policy. The rows and the
+     * session are exactly where they would have been had nothing been saved.
+     *
+     * @return false, having done nothing, when [rejected] is no longer the config in force.
      */
-    private suspend fun tearDown() {
-        sdkWarn { logger.w(TAG, "Auth expired — stopping tracking and clearing the upload queue") }
-        runCatching { trackIt.stop() }
-        queue.clearOnAuthExpiry()
-        config = null
-        transport = null
-        artifacts.registerSyncTrigger(null)
-        networkMonitor.stop()
+    private suspend fun onAuthExpired(rejected: SyncConfig): Boolean {
+        val pause = synchronized(configLock) {
+            if (config !== rejected) return false
+            val keepsData = configRestored ||
+                rejected.onAuthExpired == AuthExpiredPolicy.PAUSE_UPLOADS_KEEP_TRACKING
+            dropConfig(reason = if (keepsData) "401 — credential expired" else null)
+            keepsData
+        }
+        if (pause) {
+            sdkWarn {
+                logger.w(TAG, "Auth expired — uploads paused, tracking and queued rows kept. Re-configure to resume")
+            }
+        } else {
+            sdkWarn { logger.w(TAG, "Auth expired — stopping tracking and clearing the upload queue") }
+            endSessionAndClearQueue(trackIt, queue)
+        }
+        return true
     }
 
     private fun defaultTransport(): SyncTransport = runCatching { OkHttpSyncTransport() }
@@ -1013,6 +1239,9 @@ public class TrackerSync internal constructor(
 
     public companion object {
         private const val TAG = "TrackerSync"
+
+        /** Enough for a refresh plus a host replacing the config; a bound, not a target. */
+        private const val MAX_CREDENTIALS_PER_SYNC = 3
 
         @SuppressLint("StaticFieldLeak") // getInstance() stores only applicationContext.
         @Volatile
@@ -1097,6 +1326,7 @@ public class TrackerSync internal constructor(
                 artifacts = access,
                 eventSink = sink,
                 logEventSink = logSink,
+                configStore = SyncConfigStore(app, access.logger),
             )
         }
 
@@ -1161,14 +1391,16 @@ internal class SyncWorker(
     override suspend fun doWork(): Result {
         val sync = TrackerSync.getInstance(applicationContext)
 
-        // Nothing is listening, so there is nothing this attempt can do and nothing a later
-        // one could do either — `configure()` is the host's call, not an event this worker
-        // can wait for. Reported as done rather than retried because a retry is not free:
+        // Often a process WorkManager built after Android killed the app, in which the host
+        // has not configured anything. The saved copy is what lets the queue drain anyway.
+        //
+        // With neither, nothing this attempt can do and nothing a later one could do either:
+        // `configure()` is the host's call, not an event this worker can wait for. Reported as done rather than retried because a retry is not free:
         // it leaves this unique work ENQUEUED in backoff, and everything that then asks for
         // a drain under `KEEP` is silently dropped for as long as that lasts. A host that
         // configures sync later than `Application.onCreate` would otherwise poison the
         // queue on every process start.
-        if (!sync.isConfigured) return Result.success()
+        if (!sync.restoreSavedConfig()) return Result.success()
 
         return when (val result = sync.syncNow()) {
             is SyncQueue.Result.Uploaded, SyncQueue.Result.Empty -> Result.success()

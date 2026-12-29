@@ -144,7 +144,9 @@ internal class CaptureLauncher(
         oneShotProvider.resetFailures()
 
         motionController.start(config)
-        streamController.start(config, vehicular = false)
+        // A session killed mid-drive comes back on the tier it was driving on. `false` for
+        // every new session, which has to measure vehicle speed first.
+        streamController.start(config, vehicular = ingestor.resumedMidDrive)
 
         // Armed **after** the stream, so its first evaluation judges a stream that exists.
         // A session opened while location was switched off is therefore suspended
@@ -277,6 +279,7 @@ internal class ResumeCaptureUseCase(
     private val lifecycle: CaptureLifecycleLock,
     private val permissions: PermissionManager,
     private val providerStateMonitor: ProviderStateMonitor,
+    private val syncScheduler: SyncScheduler,
     private val events: MutableSharedFlow<TrackerEvent>,
     private val logger: TrackLogger,
     /** The graph's `applyConfig` — see `StartTrackingUseCase`. */
@@ -371,6 +374,7 @@ internal class ResumeCaptureUseCase(
 
         launcher.launch(session, config)
         lastFailure = null
+        syncScheduler.onCaptureResumed()
 
         val message = when (trigger) {
             // Verbatim from before the trigger existed: dashboards and docs/APP-LOG-API.md
